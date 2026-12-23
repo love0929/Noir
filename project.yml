@@ -1,0 +1,117 @@
+name: MediaPlayer
+options:
+  bundleIdPrefix: com.av115
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+  generateEmptyDirectories: true
+packages:
+  VLCKit:
+    url: https://github.com/videolan/vlckit
+    branch: master
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    # 2.0.0（构建 200）：登录方式改版，首次启动清空旧 115/JavDB
+    # 登录需重新登录（媒体库缓存保留，见 AV115App.LoginReset200）。
+    # bundle id 保持 com.av115.app 不变，可覆盖安装旧版不丢数据；
+    # Info.plist 的版本字段引用下面两个变量，无需另改。
+    MARKETING_VERSION: "2.3.8"
+    CURRENT_PROJECT_VERSION: "238"
+    TARGETED_DEVICE_FAMILY: "1,2"
+targets:
+  MediaPlayer:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: AV115
+        excludes:
+          - "Info.plist"
+    # 图标 PNG 是二进制、推不上仓库（push-files 只支持文本），
+    # 构建时由纯文本脚本现场生成到 AppIcon.appiconset（Contents.json
+    # 引用的 icon-1024.png），同一脚本再生成一份到
+    # SplashIcon.imageset 供开屏动画引用真实 App 图标图
+    # （与桌面图标同源同图，不是矢量复刻）。脚本纯标准库、
+    # 幂等、失败用占位图且不阻断构建；生成的 PNG 已加入
+    # .gitignore，不要提交/推送。
+    preBuildScripts:
+      - name: Generate App Icon
+        script: |
+          python3 "$SRCROOT/scripts/generate_icon.py" "$SRCROOT/AV115/Assets.xcassets/AppIcon.appiconset/icon-1024.png" || true
+          python3 "$SRCROOT/scripts/generate_icon.py" "$SRCROOT/AV115/Assets.xcassets/SplashIcon.imageset/icon-1024.png" || true
+        basedOnDependencyAnalysis: false
+    dependencies:
+      - package: VLCKit
+        product: VLCKit
+    info:
+      path: AV115/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: zh_CN
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDisplayName: Noir
+        CFBundleName: $(PRODUCT_NAME)
+        LSRequiresIPhoneOS: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchStoryboardName: ""
+        # 状态栏正常显示，仅播放页沉浸隐藏。VC-based
+        # 必须 true，SwiftUI .statusBarHidden 才生效
+        # （标准 SwiftUI 根 hosting 亦然）；播放页全屏
+        # 模态 .statusBarHidden(true) 靠它隐藏。
+        UIStatusBarHidden: false
+        UIViewControllerBasedStatusBarAppearance: true
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        "UISupportedInterfaceOrientations~ipad":
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # 备份包文档类型（与 Info.plist 同步）；UTI 与
+        # .kinobackup 扩展名保持不变，旧备份包照常导入。
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Noir 备份包
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Owner
+            LSItemContentTypes:
+              - com.av115.kinobackup
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.av115.kinobackup
+            UTTypeDescription: Noir 备份包
+            UTTypeConformsTo:
+              - public.data
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - kinobackup
+        LSSupportsOpeningDocumentsInPlace: true
+        UIFileSharingEnabled: true
+        NSFaceIDUsageDescription: 用于确认退出 115 登录、清空本地缓存等高危操作
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.av115.app
+        MARKETING_VERSION: "2.3.8"
+        CURRENT_PROJECT_VERSION: "238"
+        PRODUCT_NAME: MediaPlayer
+        # 模块名避开系统 MediaPlayer 框架（代码有 import MediaPlayer）。
+        PRODUCT_MODULE_NAME: MediaLibraryApp
+        INFOPLIST_FILE: AV115/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        ENABLE_PREVIEWS: YES
+schemes:
+  MediaPlayer:
+    build:
+      targets:
+        MediaPlayer: all
+    run:
+      config: Debug
+    archive:
+      config: Release
