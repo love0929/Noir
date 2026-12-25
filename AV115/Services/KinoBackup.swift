@@ -4,9 +4,16 @@ import Foundation
 ///
 /// 本质是「只存储、不压缩」的 ZIP 包：
 /// - `manifest.json`：全部条目/未识别文件/本地归类/已导入
-///   记录/未匹配字幕/播放进度 + 封面索引；
+///   记录/未匹配字幕/播放进度/演员档案 +
+///   封面与自定义头像索引；
 /// - `Covers/<缓存键>.jpg`：封面缓存目录里的全部图片
-///   （刮削封面、竖版海报、115 封面、截帧封面、女优头像）。
+///   （刮削封面、竖版海报、115 封面、截帧封面、女优头像）；
+/// - `Avatars/<头像键>.jpg`：自定义演员头像。
+///
+/// 导入沿用 2.3.9 合并逻辑：条目/封面/归类/文件夹/
+/// 字幕/进度合并补全，不删本地已有记录；备份里有的
+/// 演员档案（女优/女演员分类 + 自定义头像）覆盖同名
+/// 本地档案，备份里没有的本地档案保留。
 ///
 /// 为什么不用 JSON+base64：用户封面可达近 1GB，base64
 /// 全量进内存会爆。ZIP 存储格式可流式逐文件拷贝，
@@ -29,6 +36,14 @@ struct KinoBackupManifest: Codable {
     var unmatchedSubtitles: [SubtitleFile]
     var playbackProgress: [String: PlaybackProgress]
     var covers: [CoverInfo]
+    /// 演员档案（分类 + 自定义头像键）。2.4.0 起导出
+    /// 带此字段（可为空数组）；导入时覆盖同名本地
+    /// 档案，备份里没有的本地档案保留。旧备份无此
+    /// 字段（nil）时不触碰本地档案。Optional 兼容旧包。
+    var actressProfiles: [ActressProfile]? = nil
+    /// 自定义头像图片索引（包内 Avatars/ 下）。
+    /// 旧备份无此字段即无自定义头像可同步。
+    var customAvatars: [CoverInfo]? = nil
 
     struct CoverInfo: Codable {
         /// CoverCache 缓存键（番号 / 番号-thumb / 番号-115 /

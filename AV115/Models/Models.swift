@@ -135,9 +135,14 @@ struct SubtitleFile: Identifiable, Codable, Hashable {
 /// - scrape：现有流程，JavDB 刮削（刮不到落文件名兜底）。
 /// - frameCover：不刮削，导入后逐个截高清帧作封面，
 ///   条目以文件名兜底进未归类，之后可手动匹配/重刮。
+/// - uncategorized：导入至未归类，不刮削、不截帧/封面，
+///   新文件逐个以文件名进未归类等用户自己修改匹配；
+///   已在库（已识别/已归类/已在未归类）的文件不降级、
+///   不覆盖，只补字幕挂载。
 enum ImportMode {
     case scrape
     case frameCover
+    case uncategorized
 }
 
 /// 播放进度（按番号保存，续播用）。
@@ -227,7 +232,13 @@ enum ScrapeState: Codable, Equatable {
 
 /// 海报墙中的一条：一个番号 + 对应文件 + 刮削结果。
 struct LibraryEntry: Identifiable, Codable, Equatable {
-    var id: String { code }
+    /// 独立条目身份（2.4.x 数据兼容）：同番号拆分条目
+    /// 各有 entryID，列表/删除/归类/进度/封面缓存按它
+    /// 区分；2.3.9 旧条目为 nil，id 退回番号。
+    /// 旧缓存/旧备份无此字段，Optional 兼容解码。
+    var entryID: String? = nil
+    var id: String { entryID ?? code }
+    func matchesIdentity(_ key: String) -> Bool { id == key }
     /// 番号（用户可在「修改匹配」里改，故为 var）。
     var code: String
     var files: [VideoFile]
@@ -278,6 +289,15 @@ struct LibraryEntry: Identifiable, Codable, Equatable {
     var manualCategoryActress: String? = nil
     /// 手动归类最后修改时间（备份合并判断用）。旧缓存无此字段。
     var manualCategoryUpdatedAt: Date? = nil
+    /// 演员核对页手动摘出标记：用户在双屏查重时把本文件
+    /// 从原归类条目摘到未归类（或选了已识别文件降回
+    /// 未归类）。正常网盘导入/重扫时据此只刷新本条目
+    /// 文件信息，不再按番号自动并回原条目；手动匹配
+    /// 合并/单独刮削后清除。旧缓存/旧备份无此字段，
+    /// Optional 兼容解码，随整条目 Codable 进备份。
+    var isCheckExtracted: Bool? = nil
+
+    var checkExtracted: Bool { isCheckExtracted == true }
 
     /// 女优分类归属：手动归类优先，其次实际主演。
     var effectiveCategoryActress: String? {
@@ -382,9 +402,9 @@ struct LibraryEntry: Identifiable, Codable, Equatable {
     /// 缓存，切换主封面来源时互不冒充、切回刮削封面不用
     /// 重新下载。
     var mainCoverCacheKey: String {
-        if usesPan115Cover { return CoverCache.pan115CacheKey(for: code) }
-        if usesFrameCover { return CoverCache.frameCacheKey(for: code) }
-        return code
+        if usesPan115Cover { return CoverCache.pan115CacheKey(for: id) }
+        if usesFrameCover { return CoverCache.frameCacheKey(for: id) }
+        return id
     }
 
     /// 海报墙用图：优先竖版正面封面 thumb_url，裁切填满竖版格子
@@ -403,12 +423,12 @@ struct LibraryEntry: Identifiable, Codable, Equatable {
     /// 海报图缓存键：115 主封面、视频帧封面、竖版图与发售
     /// 封面分开缓存。
     var posterCacheKey: String {
-        if usesPan115Cover { return CoverCache.pan115CacheKey(for: code) }
-        if usesFrameCover { return CoverCache.frameCacheKey(for: code) }
+        if usesPan115Cover { return CoverCache.pan115CacheKey(for: id) }
+        if usesFrameCover { return CoverCache.frameCacheKey(for: id) }
         if let thumb = metadata?.thumbURL, !thumb.isEmpty {
-            return CoverCache.thumbCacheKey(for: code)
+            return CoverCache.thumbCacheKey(for: id)
         }
-        return code
+        return id
     }
 
     /// 海报图是否来自横版发售封面（需裁右半正面填充竖格）。
@@ -484,6 +504,27 @@ struct ImportedFolderRecord: Codable, Hashable {
     var importedAt: Date
 }
 
+/// 演员分类：女优（默认）/ 女演员。编辑头像后首次
+/// 选择，或长按卡片改分类；未选过的一律在女优页。
+enum ActressProfileCategory: String, Codable, CaseIterable,
+                             Identifiable {
+    case actress = "女优"
+    case performer = "女演员"
+    var id: String { rawValue }
+    var title: String { rawValue }
+}
+
+/// 演员档案：按分类演员名精确键控。保存分类、是否
+/// 已由用户选过分类、自定义头像文件键。
+struct ActressProfile: Codable, Hashable, Identifiable {
+    var name: String
+    var category: ActressProfileCategory = .actress
+    var categoryChosen: Bool = false
+    var customAvatarKey: String? = nil
+    var updatedAt: Date = Date()
+    var id: String { name }
+}
+
 /// 本地缓存文件结构。
 struct LibraryCache: Codable {
     var entries: [LibraryEntry]
@@ -500,15 +541,22 @@ struct LibraryCache: Codable {
     /// 播放页字幕面板里可手动挂载对应。旧缓存没有此字段，
     /// Optional 保证兼容解码。
     var unmatchedSubtitles: [SubtitleFile]?
+    /// 演员档案（分类 + 自定义头像键），按演员名键控。
+    /// 旧缓存没有此字段，Optional 保证兼容解码。
+    var actressProfiles: [String: ActressProfile]? = nil
 }
 
 /// 双/多女主待选主演员：刮削后排队弹窗，
 /// 用户选定后按所选主演归类；跳过暂用第一位。
 struct LeadActressChoice: Identifiable, Equatable {
     var id: String { code }
+    /// 条目身份键（entryID 或旧条目番号），定位条目用。
     var code: String
     var title: String
     var actresses: [String]
+    /// 展示用真番号（身份键可能是 entry-xxx，不直接显示）。
+    var displayCode: String? = nil
+    func matchesIdentity(_ key: String) -> Bool { id == key }
 }
 
 /// 网盘目录直属视频/字幕已导入计数。

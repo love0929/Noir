@@ -627,7 +627,7 @@ struct PlayerView: View {
                 .playerLiquidGlass(in: Circle())
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressScaleButtonStyle())
         .disabled(disabled)
     }
 
@@ -650,7 +650,7 @@ struct PlayerView: View {
             .playerLiquidGlass(in: RoundedRectangle(cornerRadius: 18))
             .contentShape(RoundedRectangle(cornerRadius: 18))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressScaleButtonStyle(scale: 0.96))
     }
 
     private func unlockButton(safe: EdgeInsets) -> some View {
@@ -674,7 +674,7 @@ struct PlayerView: View {
                     .playerLiquidGlass(in: Capsule())
                     .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressScaleButtonStyle())
                 .padding(.trailing, safe.trailing + 14)
                 .padding(.bottom, safe.bottom + 18)
             }
@@ -717,10 +717,12 @@ struct PlayerView: View {
                             Image(systemName: "chevron.left")
                                 .font(.headline.weight(.semibold))
                                 .foregroundStyle(.white)
-                                .frame(width: 36, height: 44)
-                                .contentShape(Rectangle())
+                                .frame(width: 44, height: 44)
+                                .playerLiquidGlass(in: Circle())
+                                .contentShape(Circle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PressScaleButtonStyle())
+                        .accessibilityLabel("返回")
                     }
                     Text(panel == .subtitle && showSubtitleSettings
                          ? "字幕设置" : panel.title)
@@ -736,24 +738,28 @@ struct PlayerView: View {
                                 Text("恢复默认")
                             }
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.85))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
                             .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                            .playerLiquidGlass(in: Capsule())
+                            .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PressScaleButtonStyle())
                     }
                     Button {
                         self.panel = nil
                         showSubtitleSettings = false
                         scheduleAutoHide()
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(.white.opacity(0.7))
-                            .frame(width: 52, height: 52)
-                            .contentShape(Rectangle())
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .playerLiquidGlass(in: Circle())
+                            .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressScaleButtonStyle())
+                    .accessibilityLabel("关闭")
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 14)
@@ -837,12 +843,17 @@ struct PlayerView: View {
                         .foregroundStyle(.white.opacity(0.55))
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 14)
                 .frame(minHeight: 54)
-                .contentShape(Rectangle())
+                .background(Color.white.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 14,
+                                                 style: .continuous))
+                .contentShape(RoundedRectangle(
+                    cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, 8)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressScaleButtonStyle(scale: 0.99))
             panelRow(title: "关闭字幕",
                      selected: engine.activeExternalSubtitleID == nil
                         && !engine.embeddedSubtitleTracks.contains {
@@ -883,12 +894,17 @@ struct PlayerView: View {
                     Spacer()
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 16)
                 .frame(minHeight: 54)
-                .contentShape(Rectangle())
+                .background(Color.white.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 14,
+                                                 style: .continuous))
+                .contentShape(RoundedRectangle(
+                    cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, 8)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressScaleButtonStyle(scale: 0.99))
             if let note = engine.subtitleNote {
                 panelNote(note)
             }
@@ -920,20 +936,21 @@ struct PlayerView: View {
                                         ? .semibold : .regular))
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity)
-                                .frame(height: 42)
+                                .frame(height: 44)
                                 .background(
                                     subtitleSizeIndex == index
-                                        ? Color.white.opacity(0.22)
+                                        ? Color.accentColor.opacity(0.85)
                                         : Color.clear,
                                     in: RoundedRectangle(cornerRadius: 10))
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PressScaleButtonStyle(scale: 0.96))
                     }
                 }
                 .padding(4)
-                .background(Color.white.opacity(0.10),
-                            in: RoundedRectangle(cornerRadius: 14))
+                .playerLiquidGlass(
+                    in: RoundedRectangle(cornerRadius: 14,
+                                         style: .continuous))
             }
 
             VStack(alignment: .leading, spacing: 12) {
@@ -978,11 +995,13 @@ struct PlayerView: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.white)
                         .frame(width: 82, height: 44)
-                        .background(Color.white.opacity(0.14),
-                                    in: RoundedRectangle(cornerRadius: 12))
-                        .contentShape(Rectangle())
+                        .playerLiquidGlass(
+                            in: RoundedRectangle(cornerRadius: 12,
+                                                 style: .continuous))
+                        .contentShape(RoundedRectangle(
+                            cornerRadius: 12, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressScaleButtonStyle())
                     Spacer()
                     Text(engine.subtitleOffsetText)
                         .font(.body.weight(.semibold).monospacedDigit())
@@ -998,11 +1017,13 @@ struct PlayerView: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.white)
                         .frame(width: 82, height: 44)
-                        .background(Color.white.opacity(0.14),
-                                    in: RoundedRectangle(cornerRadius: 12))
-                        .contentShape(Rectangle())
+                        .playerLiquidGlass(
+                            in: RoundedRectangle(cornerRadius: 12,
+                                                 style: .continuous))
+                        .contentShape(RoundedRectangle(
+                            cornerRadius: 12, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressScaleButtonStyle())
                 }
             }
 
@@ -1016,10 +1037,15 @@ struct PlayerView: View {
                     Spacer()
                 }
                 .foregroundStyle(.white)
+                .padding(.horizontal, 14)
                 .frame(minHeight: 48)
-                .contentShape(Rectangle())
+                .playerLiquidGlass(
+                    in: RoundedRectangle(cornerRadius: 14,
+                                         style: .continuous))
+                .contentShape(RoundedRectangle(
+                    cornerRadius: 14, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressScaleButtonStyle(scale: 0.99))
 
             Text("外挂字幕大小、位置与偏移立即生效；内嵌字幕偏移立即生效，大小与位置下次播放时生效。")
                 .font(.caption)
@@ -1043,7 +1069,8 @@ struct PlayerView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.system(size: 16, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(selected
+                                         ? Color.accentColor : .white)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     if let subtitle = subtitle {
@@ -1059,13 +1086,17 @@ struct PlayerView: View {
                         .foregroundStyle(Color.accentColor)
                 }
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, 10)
             .padding(.vertical, 14)
             .frame(minHeight: 54)
-            .background(selected ? Color.white.opacity(0.10) : .clear)
-            .contentShape(Rectangle())
+            .background(selected ? Color.white.opacity(0.12) : .clear,
+                        in: RoundedRectangle(cornerRadius: 14,
+                                             style: .continuous))
+            .contentShape(RoundedRectangle(
+                cornerRadius: 14, style: .continuous))
+            .padding(.horizontal, 8)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressScaleButtonStyle(scale: 0.99))
     }
 
     private func panelSectionTitle(_ title: String) -> some View {
@@ -1111,7 +1142,7 @@ struct PlayerView: View {
     }
 
     private var playlistIndex: Int? {
-        playlist.firstIndex(where: { $0.code == currentRequest.code })
+        playlist.firstIndex(where: { $0.id == currentRequest.code })
     }
 
     private var canPlayPrevious: Bool { (playlistIndex ?? 0) > 0 }
@@ -1127,7 +1158,7 @@ struct PlayerView: View {
         guard playlist.indices.contains(target),
               let file = playlist[target].preferredPlayableFile
         else { return }
-        switchTo(PlaybackRequest(code: playlist[target].code, file: file))
+        switchTo(PlaybackRequest(code: playlist[target].id, file: file))
     }
 
     private func switchTo(_ next: PlaybackRequest) {
@@ -1144,14 +1175,14 @@ struct PlayerView: View {
     @ViewBuilder
     private var playlistContent: some View {
         let currentEntry = store.entries.first(
-            where: { $0.code == currentRequest.code })
+            where: { $0.matchesIdentity(currentRequest.code) })
         if let entry = currentEntry, entry.files.count > 1 {
             panelSectionTitle("\(entry.code) · 本片文件")
             ForEach(entry.files) { file in
                 panelRow(title: file.name,
                          subtitle: file.sizeText,
                          selected: file.id == currentRequest.file.id) {
-                    switchTo(PlaybackRequest(code: entry.code, file: file))
+                    switchTo(PlaybackRequest(code: entry.id, file: file))
                 }
             }
             panelSectionTitle("影片列表")
@@ -1161,9 +1192,9 @@ struct PlayerView: View {
         } else {
             ForEach(playlist) { entry in
                 panelRow(title: "\(entry.code)  \(entry.displayTitle)",
-                         selected: entry.code == currentRequest.code) {
+                         selected: entry.id == currentRequest.code) {
                     if let file = entry.preferredPlayableFile {
-                        switchTo(PlaybackRequest(code: entry.code, file: file))
+                        switchTo(PlaybackRequest(code: entry.id, file: file))
                     }
                 }
             }
@@ -1454,7 +1485,7 @@ final class PlayerEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     func titleText(for request: PlaybackRequest,
                    store: LibraryStore) -> String {
         if let entry = store.entry(code: request.code) {
-            return "\(request.code)  \(entry.displayTitle)"
+            return "\(entry.code)  \(entry.displayTitle)"
         }
         return request.code
     }
@@ -2176,7 +2207,8 @@ final class PlayerEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             if stem.hasPrefix(videoStem + ".")
                 || stem.hasPrefix(videoStem + "_")
                 || stem.hasPrefix(videoStem + " ") { return 1 }
-            if stem.lowercased().contains(request.code.lowercased()) {
+            if let fileCode = request.file.code,
+               stem.lowercased().contains(fileCode.lowercased()) {
                 return 2
             }
             if stem.contains(videoStem) { return 3 }

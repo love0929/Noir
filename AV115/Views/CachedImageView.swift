@@ -302,13 +302,15 @@ struct CachedImageView: View {
     }
 }
 
-/// 主演女优大头照：只用 JavDB 刮削到的真实头像（登录后 API
-/// actors 的 avatar_url，刮削时落本地缓存，离线可看）。
-/// 没有头像就显示占位（人物图标 + 首字），绝不拿作品封面冒充；
-/// 重新刮削补到头像后自动显示。方形裁切填满，尺寸受控不溢出。
+/// 演员头像：自定义头像（高清帧截取）优先，其次 JavDB
+/// 刮削真头像；都没有显示占位。自定义与 JavDB 显示规格
+/// 完全一致：方形填满、无边框无标记，由外层统一圆角。
+/// 自定义文件缺失时自动回退 JavDB。
 struct ActressAvatarView: View {
     let name: String
     let avatarURL: String?
+    var customAvatarKey: String? = nil
+    var revision: Int = 0
     @State private var image: UIImage?
 
     var body: some View {
@@ -343,17 +345,28 @@ struct ActressAvatarView: View {
                     return
                 }
                 if image != nil { image = nil }
-                let loaded = await CoverImageLoader.load(
-                    memoryKey: memoryKey,
-                    cacheKey: CoverCache.avatarCacheKey(for: name),
-                    urlString: avatarURL,
-                    maxPixelDimension: 360, cropRightHalf: false)
+                var loaded: UIImage?
+                if let customAvatarKey {
+                    loaded = await CoverImageLoader.load(
+                        memoryKey: memoryKey,
+                        cacheKey: customAvatarKey,
+                        urlString: nil,
+                        maxPixelDimension: 720,
+                        cropRightHalf: false)
+                }
+                if loaded == nil {
+                    loaded = await CoverImageLoader.load(
+                        memoryKey: memoryKey,
+                        cacheKey: CoverCache.avatarCacheKey(for: name),
+                        urlString: avatarURL,
+                        maxPixelDimension: 360, cropRightHalf: false)
+                }
                 guard !Task.isCancelled else { return }
                 image = loaded
             }
     }
 
     private var memoryKey: String {
-        "avatar|\(name)|\(avatarURL ?? "")|360"
+        "avatar|\(name)|\(customAvatarKey ?? "")|\(avatarURL ?? "")|r\(revision)"
     }
 }
