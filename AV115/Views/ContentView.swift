@@ -4,7 +4,7 @@ import LocalAuthentication
 import UniformTypeIdentifiers
 
 /// 根视图：系统原生 TabView 底部导航——媒体库 / 未归类 /
-/// 演员 / 网盘 / 设置，五标签全显示。搜索不在底部占位
+/// 女优 / 网盘 / 设置，五标签全显示。搜索不在底部占位
 /// （此前 iOS 26 search role 圆钮 + 五标签挤出「更多」，
 /// 设置被收进更多），改放媒体库页右上角图标钮。
 /// 未登录 115 也照常进主界面（本地片库/设置/备份可用），
@@ -37,8 +37,8 @@ struct ContentView: View {
                 tabView
             }
         }
-            // 重按当前 Dock 标签只退一级（不跳回根页）：
-            // TabBar 触摸拦截 + 代理双保险，见下方实现。
+            // 重复点击当前标签只返回上一级、不跳回根页：
+            // 系统默认 re-tap 是 popToRoot，装代理拦截。
             .overlay {
                 TabReselectInstaller()
                     .frame(width: 0, height: 0)
@@ -98,7 +98,7 @@ struct ContentView: View {
                 Tab("未归类", systemImage: "tray", value: 4) {
                     UncategorizedView()
                 }
-                Tab("演员", systemImage: "person.crop.rectangle", value: 1) {
+                Tab("女优", systemImage: "person.crop.rectangle", value: 1) {
                     NavigationStack { ActressGridView() }
                 }
                 Tab("网盘", systemImage: "folder", value: 2) {
@@ -124,7 +124,7 @@ struct ContentView: View {
                     .tag(4)
                 NavigationStack { ActressGridView() }
                     .tabItem {
-                        Label("演员", systemImage: "person.crop.rectangle")
+                        Label("女优", systemImage: "person.crop.rectangle")
                     }
                     .tag(1)
                 NavigationStack {
@@ -179,10 +179,11 @@ struct AppLockView: View {
                 authenticate()
             } label: {
                 Text(isAuthenticating ? "验证中…" : "解锁")
+                    .font(.system(size: 17, weight: .semibold))
                     .frame(maxWidth: 240)
+                    .frame(height: 50)
             }
-            .buttonStyle(GlassCapsuleButtonStyle(
-                kind: .primary, compact: false))
+            .buttonStyle(.borderedProminent)
             .disabled(isAuthenticating)
             if noPasscode {
                 // 开锁后用户又删了系统锁屏密码时验证无从
@@ -190,8 +191,7 @@ struct AppLockView: View {
                 Button("设备未设锁屏密码，直接进入") {
                     onUnlock()
                 }
-                .buttonStyle(GlassCapsuleButtonStyle(
-                    kind: .normal, compact: true))
+                .font(.footnote)
             }
             Spacer()
         }
@@ -240,32 +240,18 @@ struct AppLockView: View {
     }
 }
 
-// MARK: - 重按当前 Dock 标签只退一级
+// MARK: - 重复点击当前标签只回上一级
 
-/// 用户定版行为：在 115/阿朱/JPG 点 Dock「网盘」退到
-/// 阿朱，再点退到 115，一次只退一级；演员/未归类/
-/// 媒体库/设置同理，最外层原地不动。切到别的标签
-/// 再回来层级保留（那不是返回）。
-///
-/// 为什么换机制：2.4.5/2.4.6 只靠 UITabBarController
-/// 代理 shouldSelect return false，真机 iOS 26 上没
-/// 生效（视频实锤 JPG 点网盘直接跳回根目录）——代理
-/// 可能被 SwiftUI 在更新时换回、探针视图没进窗口层级
-/// 没装上、或 shouldSelect 对重按根本不回调。只改代理
-/// 逻辑等于再赌一次，故三层一起上：
-/// 1. 主防线：在真实 UITabBar 上装触摸拦截手势，
-///    touchesBegan 就判定点的是不是当前标签，是则
-///    立即识别并取消触摸投递，系统压根收不到这次
-///    重按、不会 popToRoot；我们自己对当前标签的
-///    导航栈 pop 一级。点其他标签手势直接失败，
-///    触摸照常交给系统切页。
-/// 2. 副防线：代理 shouldSelect 按下标判重按（不用
-///    对象恒等，iOS 26 包装 VC 可能不是同一实例），
-///    命中同样只 pop 一级并 return false。
-/// 3. 安装保障：探针进窗口后重试 + 2 秒巡检，SwiftUI
-///    重建 TabBar/换回代理时自动补装手势与代理。
-/// 手势与代理同一次点击都触发时靠时间戳去重，
-/// 只 pop 一级，绝不双退。
+/// 系统默认重复点击当前标签会 popToRoot 直接跳回根页；
+/// 用户要求只返回上一级、别跳级。SwiftUI 的 selection
+/// Binding 对 re-tap 不保证回调，且现有 NavigationLink
+/// 都是无值 destination 型、NavigationPath 管不住，
+/// 故在 UIKit 层拦截：给 UITabBarController 套一层代理，
+/// shouldSelect 发现点的是当前标签时，对该标签的
+/// UINavigationController 只 pop 一级并 return false
+/// （已在根页则无动作）；切其他标签照常转发原代理。
+/// iOS 26 Tab 与旧版 tabItem 两路底层都是
+/// UITabBarController，一并生效。
 private struct TabReselectInstaller: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> ProbeViewController {
         ProbeViewController()
@@ -277,96 +263,39 @@ private struct TabReselectInstaller: UIViewControllerRepresentable {
     }
 
     final class ProbeViewController: UIViewController {
-        private var patrolTimer: Timer?
-        private var sceneObserver: NSObjectProtocol?
-
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
             scheduleInstall()
-            startPatrol()
-        }
-
-        override func viewWillAppear(_ animated: Bool) {
-            super.viewWillAppear(animated)
-            scheduleInstall()
-            startPatrol()
-        }
-
-        deinit {
-            patrolTimer?.invalidate()
-            if let sceneObserver {
-                NotificationCenter.default
-                    .removeObserver(sceneObserver)
-            }
-        }
-
-        /// 巡检：SwiftUI 可能在视图更新时重建 TabBar 或
-        /// 把代理换回自己的，每 2 秒查一次、缺了补装。
-        /// 遍历层级很小，开销可忽略；回前台也立刻查。
-        private func startPatrol() {
-            if patrolTimer == nil {
-                patrolTimer = Timer.scheduledTimer(
-                    withTimeInterval: 2, repeats: true
-                ) { [weak self] _ in
-                    self?.install()
-                }
-            }
-            if sceneObserver == nil {
-                sceneObserver = NotificationCenter.default
-                    .addObserver(
-                        forName: UIScene.didActivateNotification,
-                        object: nil, queue: .main
-                    ) { [weak self] _ in
-                        self?.scheduleInstall()
-                    }
-            }
         }
 
         func scheduleInstall() {
             DispatchQueue.main.async { [weak self] in
                 self?.install()
             }
-            // 首帧 TabBar 可能还没建好，稍后再补一次。
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + 0.6
-            ) { [weak self] in
-                self?.install()
-            }
         }
 
         private func install() {
-            guard let tabBar = Self.findTabBarController(
-                probeWindow: view.window) else { return }
-            // 副防线：代理（被 SwiftUI 换回就重新套，
-            // 原代理转发，selection 绑定行为不丢）。
+            guard let window = view.window,
+                  let root = window.rootViewController,
+                  let tabBar = Self.findTabBarController(in: root)
+            else { return }
             if !(tabBar.delegate is TabDelegateProxy) {
                 let proxy = TabDelegateProxy(
                     original: tabBar.delegate)
+                // 切到此前未建导航栈的标签后补装滑动返回。
                 proxy.onDidSelect = { [weak self] in
                     self?.scheduleInstall()
                 }
+                // 代理是 weak 引用，用关联对象保活。
                 objc_setAssociatedObject(
-                    tabBar, &TabDelegateProxy.associationKey,
-                    proxy, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+                    tabBar, &TabDelegateProxy.associationKey, proxy,
+                    .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
                 tabBar.delegate = proxy
-            }
-            // 主防线：TabBar 触摸拦截手势，只装一次；
-            // TabBar 被重建时巡检会给新 TabBar 补装。
-            let bar = tabBar.tabBar
-            let installed = (bar.gestureRecognizers ?? [])
-                .contains { $0.name == DockTapGestureRecognizer.name }
-            if !installed {
-                let tap = DockTapGestureRecognizer()
-                tap.tabBarController = tabBar
-                bar.addGestureRecognizer(tap)
             }
             // 全局滑动返回：给每个标签的导航栈装上
             // （含已呈现 sheet 里的导航栈）。
-            if let root = bar.window?.rootViewController {
-                for nav in Self.findAllNavigationControllers(
-                    in: root) {
-                    SwipeBackInstaller.install(on: nav)
-                }
+            for nav in Self.findAllNavigationControllers(in: root) {
+                SwipeBackInstaller.install(on: nav)
             }
         }
 
@@ -385,44 +314,6 @@ private struct TabReselectInstaller: UIViewControllerRepresentable {
             return result
         }
 
-        /// 从所有窗口找 UITabBarController：探针自己的
-        /// 窗口优先，再扫全部 scene 的窗口；VC 层级里
-        /// 找不到时，从视图层级找 UITabBar 再沿响应链
-        /// 回溯（iOS 26 Tab 包装层级与旧版不同，
-        /// 两路都查才稳）。
-        private static func findTabBarController(
-            probeWindow: UIWindow?) -> UITabBarController? {
-            var windows: [UIWindow] = []
-            if let probeWindow { windows.append(probeWindow) }
-            for scene in UIApplication.shared.connectedScenes {
-                guard let windowScene = scene as? UIWindowScene
-                else { continue }
-                for window in windowScene.windows
-                where !windows.contains(where: { $0 === window }) {
-                    windows.append(window)
-                }
-            }
-            for window in windows {
-                if let root = window.rootViewController,
-                   let found = findTabBarController(in: root) {
-                    return found
-                }
-            }
-            for window in windows {
-                if let bar = findTabBar(in: window) {
-                    var responder: UIResponder? = bar
-                    while let current = responder {
-                        if let tabBar =
-                            current as? UITabBarController {
-                            return tabBar
-                        }
-                        responder = current.next
-                    }
-                }
-            }
-            return nil
-        }
-
         private static func findTabBarController(
             in vc: UIViewController) -> UITabBarController? {
             if let tabBar = vc as? UITabBarController {
@@ -438,136 +329,6 @@ private struct TabReselectInstaller: UIViewControllerRepresentable {
             }
             return nil
         }
-
-        private static func findTabBar(
-            in view: UIView) -> UITabBar? {
-            if let bar = view as? UITabBar { return bar }
-            for subview in view.subviews {
-                if let found = findTabBar(in: subview) {
-                    return found
-                }
-            }
-            return nil
-        }
-    }
-}
-
-/// Dock 重按退一级的共享执行器：手势与代理都走这里，
-/// 0.3 秒内第二次调用视为同一次点击的重复触发、
-/// 直接忽略，防双退；人手连点两下退两级间隔通常
-/// 大于 0.3 秒，不受影响。
-private enum DockReselectPopper {
-    private static var lastPopAt: Date = .distantPast
-
-    static func popOneLevel(
-        in tabBarController: UITabBarController) {
-        let now = Date()
-        guard now.timeIntervalSince(lastPopAt) > 0.3
-        else { return }
-        guard let selected =
-                tabBarController.selectedViewController,
-              selected.presentedViewController == nil,
-              let nav = findNavigationController(in: selected),
-              nav.viewControllers.count > 1,
-              nav.transitionCoordinator == nil
-        else { return }
-        lastPopAt = now
-        nav.popViewController(animated: true)
-    }
-
-    /// 当前标签子树里的导航栈：演员/网盘在 ContentView
-    /// 包了 NavigationStack，媒体库/未归类/设置在各自
-    /// 根视图内。多个时取栈最深的（正在用的那条）。
-    private static func findNavigationController(
-        in vc: UIViewController) -> UINavigationController? {
-        var candidates: [UINavigationController] = []
-        func walk(_ current: UIViewController) {
-            if let nav = current as? UINavigationController {
-                candidates.append(nav)
-            }
-            for child in current.children { walk(child) }
-        }
-        walk(vc)
-        return candidates.max {
-            $0.viewControllers.count < $1.viewControllers.count
-        }
-    }
-}
-
-/// TabBar 触摸拦截：touchesBegan 当场判定。点当前
-/// 标签 -> 立即识别 + cancelsTouchesInView 取消投递，
-/// 系统收不到重按、不会跳回根目录，我们 pop 一级；
-/// 点其他标签 -> 立即失败，触摸原样交给系统切页，
-/// Dock 外观与切页手感零改动。
-private final class DockTapGestureRecognizer:
-    UIGestureRecognizer {
-    static let name = "dockReselectPopOne"
-    weak var tabBarController: UITabBarController?
-
-    override init(target: Any?, action: Selector?) {
-        super.init(target: target, action: action)
-        name = Self.name
-        cancelsTouchesInView = true
-        delaysTouchesBegan = false
-        delaysTouchesEnded = false
-    }
-
-    convenience init() {
-        self.init(target: nil, action: nil)
-    }
-
-    override func touchesBegan(
-        _ touches: Set<UITouch>, with event: UIEvent) {
-        guard let tabBarController,
-              let bar = view as? UITabBar,
-              let touch = touches.first,
-              let index = itemIndex(
-                  at: touch.location(in: bar), in: bar),
-              index == tabBarController.selectedIndex
-        else {
-            state = .failed
-            return
-        }
-        state = .recognized
-        DockReselectPopper.popOneLevel(in: tabBarController)
-    }
-
-    override func touchesMoved(
-        _ touches: Set<UITouch>, with event: UIEvent) {}
-    override func touchesEnded(
-        _ touches: Set<UITouch>, with event: UIEvent) {}
-    override func touchesCancelled(
-        _ touches: Set<UITouch>, with event: UIEvent) {
-        state = .cancelled
-    }
-
-    /// 触点落在第几个标签：优先用 TabBar 里按钮子视图
-    /// 的真实 frame（iOS 26 悬浮 Dock 按钮区不等于
-    /// 整条宽度等分），找不到再按条宽等分兜底。
-    private func itemIndex(at point: CGPoint,
-                           in bar: UITabBar) -> Int? {
-        let itemCount = bar.items?.count ?? 0
-        guard itemCount > 0 else { return nil }
-        let buttons = bar.subviews
-            .filter { $0 is UIControl && !$0.isHidden
-                && $0.alpha > 0.01 }
-            .sorted { $0.frame.minX < $1.frame.minX }
-        if buttons.count == itemCount {
-            for (index, button) in buttons.enumerated()
-            where button.frame.insetBy(dx: -6, dy: -10)
-                .contains(point) {
-                return index
-            }
-            // 点在按钮缝隙：按最近按钮中心归属。
-            return buttons.enumerated().min {
-                abs($0.element.frame.midX - point.x)
-                    < abs($1.element.frame.midX - point.x)
-            }?.offset
-        }
-        guard bar.bounds.width > 0 else { return nil }
-        let segment = bar.bounds.width / CGFloat(itemCount)
-        let index = Int(point.x / segment)
-        return min(max(index, 0), itemCount - 1)
     }
 }
 
@@ -585,17 +346,14 @@ private final class TabDelegateProxy: NSObject,
     func tabBarController(
         _ tabBarController: UITabBarController,
         shouldSelect viewController: UIViewController) -> Bool {
-        // 按下标判重按，不用对象恒等：iOS 26 Tab 的
-        // 包装 VC 与 selectedViewController 可能不是
-        // 同一实例，恒等判断会漏、系统就跳回根目录。
-        let index = tabBarController.viewControllers?
-            .firstIndex(of: viewController)
-        if index == tabBarController.selectedIndex
-            || viewController
-                === tabBarController.selectedViewController {
-            // 重按当前标签只退一级，return false 阻止
-            // 系统 popToRoot；与手势同触发时去重防双退。
-            DockReselectPopper.popOneLevel(in: tabBarController)
+        if viewController === tabBarController.selectedViewController {
+            // 点当前标签：只 pop 一级，根页无动作；
+            // return false 阻止系统 popToRoot 跳级。
+            if let nav = Self.findNavigationController(
+                in: viewController),
+               nav.viewControllers.count > 1 {
+                nav.popViewController(animated: true)
+            }
             return false
         }
         return original?.tabBarController?(
@@ -622,6 +380,19 @@ private final class TabDelegateProxy: NSObject,
             return original
         }
         return super.forwardingTarget(for: aSelector)
+    }
+
+    private static func findNavigationController(
+        in vc: UIViewController) -> UINavigationController? {
+        if let nav = vc as? UINavigationController {
+            return nav
+        }
+        for child in vc.children {
+            if let found = findNavigationController(in: child) {
+                return found
+            }
+        }
+        return nil
     }
 }
 
@@ -1110,6 +881,7 @@ struct SettingsView: View {
     private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
+                settingsHeader
                 accountCard
                 libraryCard
                 backupCard
@@ -1122,16 +894,13 @@ struct SettingsView: View {
                 aboutCard
             }
             .padding(.horizontal, AppTheme.pagePadding)
-            // 无标题无磨砂底板：卡片直接上移，状态栏
-            // ~54 + 空隙，第一张卡不被压。
-            .padding(.top, 72)
-            .padding(.bottom, 120)
+            .padding(.top, 8)
+            .padding(.bottom, 36)
             // 全设备全宽适配（iPhone/iPad 横竖屏无黑边）；
             // 背景满幅，第一张卡在状态栏之下。
             .frame(maxWidth: AppTheme.pageMaxWidth)
             .frame(maxWidth: .infinity)
         }
-        .fullBleedScroll()
         .background(AppTheme.groupedBackground.ignoresSafeArea())
         // 与其他标签统一隐藏系统导航栏、自绘大标题：
         // 此前设置页有系统大标题栏、其余页隐藏，切标签
@@ -1206,6 +975,22 @@ struct SettingsView: View {
 
     // MARK: 各分组卡
 
+    /// 设置页标题：干净大标题 + 右侧版本号，
+    /// 与媒体库等根页同一字号层级，不堆装饰。
+    private var settingsHeader: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text("设置")
+                .font(.system(size: 34, weight: .bold))
+                .foregroundStyle(.primary)
+            Spacer()
+            Text(Self.versionText)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 4)
+    }
+
     private var accountCard: some View {
         SettingsGroup(title: "账号", icon: "person.crop.circle.fill",
                       iconColor: .blue) {
@@ -1259,58 +1044,7 @@ struct SettingsView: View {
                             value: date.formatted(date: .abbreviated,
                                                   time: .shortened))
             }
-            SettingsDivider()
-            batchFrameRow
-            if store.batchFrameCoverProgressText != nil {
-                SettingsDivider()
-                // 进度/取消/汇总复用原批量条（不带按钮）：
-                // 全部条目、成功覆盖、失败留旧，语义不变。
-                BatchFrameCoverBar(showsButton: false)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-            }
         }
-    }
-
-    /// 批量截高清帧入口：点后跳到未归类页手动勾选
-    /// 要截的（全部/未分组/各文件夹/逐部），选好在
-    /// 选择页二次提醒确认才跑，不再直接全量执行。
-    /// 运行中行变进度态并禁用，进度/取消/汇总在
-    /// 下方批量条与未归类页顶部同步显示。
-    private var batchFrameRow: some View {
-        Button {
-            store.requestBatchFrameSelection()
-        } label: {
-            HStack(spacing: 12) {
-                SettingsIcon(
-                    systemImage: "photo.on.rectangle.angled",
-                    color: .blue)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(store.isBatchFrameCoverRunning
-                         ? "正在批量截高清帧…"
-                         : "批量截高清帧封面")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(Color.accentColor)
-                    Text("到未归类手动选择要截取的")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 12)
-                if store.isBatchFrameCoverRunning {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Image(systemName: "chevron.right")
-                        .font(.caption.bold())
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 52)
-            .hitRect()
-        }
-        .buttonStyle(PressScaleButtonStyle(scale: 0.99))
-        .disabled(store.isBatchFrameCoverRunning)
-        .opacity(store.isBatchFrameCoverRunning ? 0.6 : 1)
     }
 
     /// 备份：导出全部封面+视频信息为 .kinobackup 存
@@ -1320,7 +1054,7 @@ struct SettingsView: View {
         SettingsGroup(
             title: "备份", icon: "externaldrive.fill.badge.checkmark",
             iconColor: .green,
-            footer: "备份包包含全部封面图片与视频信息（番号/标题/女优/类型/字幕/本地归类/未识别），以及演员分类（女优/女演员）与自定义头像。导出后在分享面板选「存储到文件」存到手机本地，也可发给另一台装 Noir 的设备导入。导入是合并：已有影片按文件对上补全，不重复、不覆盖你手动改的主演；备份里的演员分类与自定义头像会同步覆盖同名演员，备份里没有的本地分类与头像保留。") {
+            footer: "备份包包含全部封面图片与视频信息（番号/标题/女优/类型/字幕/本地归类/未识别）。导出后在分享面板选「存储到文件」存到手机本地，也可发给另一台装 Noir 的设备导入。导入是合并：已有影片按文件对上补全，不重复、不覆盖你手动改的主演。") {
             SettingsButtonRow(
                 icon: "square.and.arrow.up.fill", iconColor: .green,
                 title: store.isBackupWorking
@@ -1596,7 +1330,7 @@ struct SettingsView: View {
 
 extension SettingsView {
     /// 关于页版本（2.0 全新 UI）。
-    static var versionText: String { "v2.5.5" }
+    static var versionText: String { "v2.3.9" }
 }
 
 // MARK: - 设置行组件
@@ -1756,7 +1490,7 @@ struct LeadActressChoiceView: View {
         NavigationStack {
             List {
                 Section {
-                    Text("\(choice.displayCode ?? choice.code)《\(choice.title)》刮到 "
+                    Text("\(choice.code)《\(choice.title)》刮到 "
                          + "\(choice.actresses.count) 位女优，"
                          + "选一位作主演员，影片按她归类。")
                         .font(.footnote)
@@ -1776,30 +1510,20 @@ struct LeadActressChoiceView: View {
                                     .font(.caption.bold())
                                     .foregroundStyle(.secondary)
                             }
-                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(GlassRowButtonStyle())
                     }
                 }
                 Section {
-                    Button {
+                    Button("跳过（暂用第一位：\(choice.actresses.first ?? "")）") {
                         store.resolveLeadChoice(
                             code: choice.code, name: nil)
-                    } label: {
-                        Text("跳过（暂用第一位："
-                             + "\(choice.actresses.first ?? "")）")
-                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(GlassCapsuleButtonStyle(
-                        kind: .normal, compact: false))
-                    .listRowBackground(Color.clear)
                 }
             }
             .navigationTitle("选主演员")
             .navigationBarTitleDisplayMode(.inline)
         }
-        .liquidGlassTopEdge()
     }
 }
 

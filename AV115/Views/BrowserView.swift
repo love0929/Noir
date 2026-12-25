@@ -3,7 +3,7 @@ import UIKit
 
 /// 115 网盘导入页：蓝色文件夹图标 + 名称 + 日期，右侧方形勾选框，
 /// 已导入文件夹带徽标。点文件夹进子目录，勾选跨目录累计；
-/// 底部导入栏「导入至：媒体库/未归类」二选一 + 导入钮。
+/// 底部导入栏「导入至：媒体库 & 资源库」+ 导入钮。
 /// 导入为增量合并（不清旧），导入后留在本页可连续勾选再导入。
 struct BrowserView: View {
     @EnvironmentObject private var store: LibraryStore
@@ -31,15 +31,6 @@ struct BrowserView: View {
     /// 避免启动就发 115 列表请求抢资源拖慢首屏按键。
     @State private var hasAppeared = false
     @State private var showLogin = false
-    /// 导入目的地二选一（记住选择，默认媒体库保持
-    /// 旧习惯）：media=媒体库（点导入弹刮削/截帧），
-    /// uncategorized=未归类（点导入直接进未归类，
-    /// 不弹提示、不刮削不截封面）。
-    @AppStorage("importDestination")
-    private var importDestinationRaw = "media"
-    private var importToUncategorized: Bool {
-        importDestinationRaw == "uncategorized"
-    }
 
     /// 列表异常：有条目但名字全是 "-"，接口返回结构与预期不符。
     private var listAbnormal: Bool {
@@ -71,10 +62,50 @@ struct BrowserView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
+        VStack(spacing: 0) {
+            // 与其他标签统一自绘顶栏、恒隐藏系统导航栏：
+            // 此前网盘栈显示 inline 导航栏、其余栈隐藏，
+            // 切标签/push 时安全区高度变化内容下移闪一下。
+            PageTopBar(title: title,
+                       subtitle: browserSubtitle,
+                       showBack: cid != "0") {
+                Menu {
+                    if !selectableItems.isEmpty {
+                        Button {
+                            toggleSelectAll()
+                        } label: {
+                            Label(allSelectableSelected
+                                  ? "取消全选本页" : "全选本页",
+                                  systemImage: allSelectableSelected
+                                  ? "square" : "checkmark.square")
+                        }
+                    }
+                    if selectionCount > 0 {
+                        Button("清除勾选（\(selectionCount)）",
+                               role: .destructive) {
+                            store.importSelection = [:]
+                        }
+                    }
+                    Button {
+                        copyDebugInfo()
+                    } label: {
+                        Label(debugCopied ? "已复制调试信息" : "复制调试信息",
+                              systemImage: debugCopied
+                              ? "checkmark" : "doc.on.doc")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 40, height: 40)
+                        .liquidGlass(in: Circle())
+                        .contentShape(Circle())
+                }
+                .accessibilityLabel("更多")
+            }
             Group {
             if !store.isLoggedIn {
-                glassEmptyState(
+                EmptyStateView(
                     systemImage: "cloud.slash",
                     title: "未登录 115",
                     message: "登录后才能浏览网盘、导入和播放。本地媒体库与封面不受影响，可先去媒体库看已导入的影片。",
@@ -88,7 +119,7 @@ struct BrowserView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let loadError, items.isEmpty {
-                glassEmptyState(
+                EmptyStateView(
                     systemImage: "exclamationmark.triangle",
                     title: "加载失败",
                     message: loadError,
@@ -98,30 +129,16 @@ struct BrowserView: View {
             } else {
                 listContent
             }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .overlay(alignment: .top) {
-            // 根页无标题无顶栏按键，圆角列表上移；
-            // 三个点菜单已移到导入栏里。子目录内页
-            // 保留返回 + 当前文件夹名便导航，三个点
-            // 只在导入栏出现、不在顶栏重复。
-            if cid != "0" {
-                PageTopBar(title: title,
-                           subtitle: browserSubtitle,
-                           showBack: true) {
-                    EmptyView()
-                }
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if store.isLoggedIn { importBar }
         }
         .background(AppTheme.background.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
         .animation(AppAnimation.standard, value: isLoading)
         .animation(AppAnimation.standard,
                    value: items.map { $0.id })
+        .safeAreaInset(edge: .bottom) {
+            if store.isLoggedIn { importBar }
+        }
         .background(
             // iOS 16 兼容：navigationDestination(item:) 需 iOS 17，
             // 用隐藏 NavigationLink(isActive:) 代替。
@@ -178,37 +195,6 @@ struct BrowserView: View {
         }
     }
 
-    /// 空状态（未登录/加载失败）：版式同 EmptyStateView，
-    /// 按钮改主玻璃胶囊（EmptyStateView 的按钮样式在
-    /// GlassStyle.swift，不在本页改动范围）。
-    private func glassEmptyState(systemImage: String,
-                                 title: String,
-                                 message: String,
-                                 buttonTitle: String,
-                                 buttonAction: @escaping () -> Void)
-        -> some View {
-        VStack(spacing: 14) {
-            Image(systemName: systemImage)
-                .font(.system(size: 44, weight: .light))
-                .foregroundStyle(.secondary)
-            Text(title)
-                .font(.headline)
-                .foregroundStyle(.primary)
-            Text(message)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            Button(buttonTitle, action: buttonAction)
-                .buttonStyle(GlassCapsuleButtonStyle(
-                    kind: .primary, compact: false))
-                .padding(.top, 4)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 36)
-        .padding(.vertical, 48)
-        .transition(.opacity)
-    }
-
     private func startImport(mode: ImportMode) {
         let selections = Array(store.importSelection.values)
         didStartImport = true
@@ -220,67 +206,28 @@ struct BrowserView: View {
     // MARK: 列表
 
     private var listContent: some View {
-        // 文件列表外框四角圆角：此前 insetGrouped List
-        // 的分组底是满宽直角矩形，下边两个角方角。
-        // 改 ScrollView + 圆角容器（半径 32，与导入栏
-        // 28/Dock 协调），左右边距 12 与导入栏对齐，
-        // 行与分割线在圆角内裁齐。顶部留白：根页无
-        // 顶栏 72（状态栏~54 + 空隙，列表上移）；
-        // 子目录 126（状态栏 + 返回顶栏 + 空隙）；
-        // 底部 360 让出渐变磨砂导入区（含顶部 56
-        // 淡入带）+Dock，滚到底最后一行完整露在
-        // 磨砂淡入带上方、不被覆盖。往上滚时列表
-        // 仍从液态玻璃顶栏/磨砂导入区/Dock 下透过。
-        ScrollView {
-            VStack(spacing: 0) {
-                if listAbnormal {
-                    abnormalSection
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                    if !items.isEmpty { rowDivider }
-                }
-                if items.isEmpty {
-                    Text("此目录为空")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity,
-                               alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 16)
-                }
-                ForEach(Array(items.enumerated()),
-                        id: \.element.id) { index, item in
-                    row(for: item)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                    if index < items.count - 1 {
-                        rowDivider
-                    }
-                }
+        List {
+            if listAbnormal {
+                abnormalSection
+                    .listRowBackground(AppTheme.cardBackground)
             }
-            .background(AppTheme.cardBackground)
-            .clipShape(RoundedRectangle(
-                cornerRadius: 32, style: .continuous))
-            .overlay {
-                RoundedRectangle(
-                    cornerRadius: 32, style: .continuous)
-                    .stroke(AppTheme.separator.opacity(0.4),
-                            lineWidth: 0.5)
+            if items.isEmpty {
+                Text("此目录为空")
+                    .foregroundStyle(.secondary)
+                    .listRowBackground(AppTheme.cardBackground)
             }
-            .padding(.horizontal, 12)
-            .padding(.top, cid == "0" ? 72 : 126)
-            .padding(.bottom, 360)
+            ForEach(items) { item in
+                row(for: item)
+                    .listRowBackground(AppTheme.cardBackground)
+                    .listRowInsets(EdgeInsets(
+                        top: 10, leading: 16, bottom: 10, trailing: 16))
+            }
         }
-        .fullBleedScroll()
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
         // 全设备全宽（含 iPad 横屏/分屏），背景满幅。
         .frame(maxWidth: AppTheme.pageMaxWidth)
         .frame(maxWidth: .infinity)
-    }
-
-    /// 列表行间细分割线（左缩进对齐文件名）。
-    private var rowDivider: some View {
-        Divider()
-            .padding(.leading, 74)
-            .padding(.trailing, 16)
     }
 
     @ViewBuilder
@@ -292,7 +239,7 @@ struct BrowserView: View {
                 } label: {
                     rowContent(for: item)
                 }
-                .buttonStyle(PressScaleButtonStyle(scale: 0.99))
+                .buttonStyle(.plain)
             } else {
                 rowContent(for: item)
             }
@@ -305,12 +252,16 @@ struct BrowserView: View {
 
     private func rowContent(for item: DriveItem) -> some View {
         HStack(spacing: 14) {
-            GlassFileIcon(kind: item.isDirectory
-                          ? .folder
-                          : (item.isVideo ? .video
-                             : (item.isSubtitle
-                                ? .subtitle : .document)),
-                          size: 44)
+            Image(systemName: item.isDirectory
+                  ? "folder.fill"
+                  : (item.isVideo ? "film.fill"
+                     : (item.isSubtitle
+                        ? "captions.bubble.fill" : "doc.fill")))
+                .font(.system(size: 34))
+                .foregroundStyle(item.isDirectory
+                                 ? AppTheme.folderBlue
+                                 : Color.secondary)
+                .frame(width: 44)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
                     Text(item.name)
@@ -357,8 +308,11 @@ struct BrowserView: View {
         return Button {
             store.toggleImportSelection(item)
         } label: {
-            GlassCheckbox(isOn: selected, size: 26)
-                .frame(width: 44, height: 44)
+            Image(systemName: selected ? "checkmark.square.fill" : "square")
+                .font(.system(size: 25))
+                .foregroundStyle(selected ? Color.accentColor
+                                 : Color.secondary)
+                .frame(width: 38, height: 38)
                 .contentShape(Rectangle())
         }
         .buttonStyle(PressScaleButtonStyle())
@@ -379,10 +333,7 @@ struct BrowserView: View {
             } label: {
                 Label(debugCopied ? "已复制" : "复制调试信息",
                       systemImage: debugCopied ? "checkmark" : "doc.on.doc")
-                    .frame(minHeight: 28)
             }
-            .buttonStyle(GlassCapsuleButtonStyle(
-                kind: .normal, compact: true))
         }
     }
 
@@ -402,44 +353,6 @@ struct BrowserView: View {
         store.importSelection = selection
     }
 
-    /// 三个点菜单（全选/清除勾选/复制调试信息）：
-    /// 位置在导入栏一行最左，功能与原右上角一致。
-    private var moreMenu: some View {
-        Menu {
-            if !selectableItems.isEmpty {
-                Button {
-                    toggleSelectAll()
-                } label: {
-                    Label(allSelectableSelected
-                          ? "取消全选本页" : "全选本页",
-                          systemImage: allSelectableSelected
-                          ? "square" : "checkmark.square")
-                }
-            }
-            if selectionCount > 0 {
-                Button("清除勾选（\(selectionCount)）",
-                       role: .destructive) {
-                    store.importSelection = [:]
-                }
-            }
-            Button {
-                copyDebugInfo()
-            } label: {
-                Label(debugCopied ? "已复制调试信息" : "复制调试信息",
-                      systemImage: debugCopied
-                      ? "checkmark" : "doc.on.doc")
-            }
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.primary)
-                .frame(width: 52, height: 52)
-                .liquidGlass(in: Circle())
-                .contentShape(Circle())
-        }
-        .accessibilityLabel("更多")
-    }
-
     // MARK: 底部导入栏
 
     private var importBar: some View {
@@ -453,13 +366,8 @@ struct BrowserView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                     Spacer()
-                    Button(role: .destructive) {
-                        store.cancelWork()
-                    } label: {
-                        Text("取消").frame(minHeight: 28)
-                    }
-                    .buttonStyle(GlassCapsuleButtonStyle(
-                        kind: .destructive, compact: true))
+                    Button("取消", role: .destructive) { store.cancelWork() }
+                        .font(.footnote)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
@@ -472,16 +380,8 @@ struct BrowserView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                     Spacer()
-                    Button {
-                        store.selectedTab =
-                            importToUncategorized ? 4 : 0
-                    } label: {
-                        Text(importToUncategorized
-                             ? "查看未归类" : "查看媒体库")
-                            .frame(minHeight: 28)
-                    }
-                    .buttonStyle(GlassCapsuleButtonStyle(
-                        kind: .normal, compact: true))
+                    Button("查看媒体库") { store.selectedTab = 0 }
+                        .font(.footnote.bold())
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
@@ -493,131 +393,53 @@ struct BrowserView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
                 .padding(.bottom, 10)
+            Divider()
             HStack(spacing: 12) {
-                // 三个点菜单从右上角移到导入栏最左，
-                // 与导入至胶囊/导入按钮同行等高（52）。
-                moreMenu
-                // 目的地二选一菜单；框形与右侧导入按钮
-                // 统一胶囊、同高（52），只改框形。
-                Menu {
-                    Button {
-                        importDestinationRaw = "media"
-                    } label: {
-                        Label("媒体库",
-                              systemImage: importToUncategorized
-                                  ? "circle" : "checkmark.circle.fill")
-                    }
-                    Button {
-                        importDestinationRaw = "uncategorized"
-                    } label: {
-                        Label("未归类",
-                              systemImage: importToUncategorized
-                                  ? "checkmark.circle.fill" : "circle")
-                    }
-                } label: {
-                    // 「导入至：媒体库」整串在胶囊内居中，
-                    // 下拉箭头单独靠右，不把文字挤偏。
-                    ZStack {
-                        HStack(spacing: 0) {
-                            Text("导入至：")
-                                .foregroundStyle(.primary)
-                            Text(importToUncategorized
-                                 ? "未归类" : "媒体库")
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        .font(.system(size: 16,
-                                      weight: .semibold))
+                HStack(spacing: 4) {
+                    Text("导入至：")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text("媒体库 & 资源库")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .frame(maxWidth: .infinity)
-                        HStack {
-                            Spacer()
-                            Image(systemName:
-                                    "chevron.up.chevron.down")
-                                .font(.system(size: 12,
-                                              weight: .semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .frame(height: 52)
-                    .liquidGlass(in: Capsule())
-                    .contentShape(Capsule())
+                    Spacer()
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.secondary)
                 }
-                .accessibilityLabel(
-                    "导入目的地，当前"
-                    + (importToUncategorized
-                       ? "未归类" : "媒体库"))
+                .padding(.horizontal, 14)
+                .frame(height: 52)
+                .background(AppTheme.cardBackground,
+                            in: RoundedRectangle(cornerRadius: 12,
+                                                 style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(AppTheme.separator.opacity(0.5),
+                                lineWidth: 0.5)
+                }
 
                 Button {
-                    if importToUncategorized {
-                        // 未归类：直接导入，不弹刮削/截帧。
-                        startImport(mode: .uncategorized)
-                    } else {
-                        // 媒体库：导入前整批选刮削还是截帧。
-                        showImportModePicker = true
-                    }
+                    // 导入前整批选一次模式：刮削还是截帧。
+                    showImportModePicker = true
                 } label: {
                     Text(selectionCount > 0
                          ? "导入（\(selectionCount)）" : "导入")
-                        .frame(minWidth: 64, minHeight: 28)
+                        .font(.system(size: 17, weight: .semibold))
+                        .frame(minWidth: 76)
+                        .frame(height: 52)
                 }
-                .buttonStyle(GlassCapsuleButtonStyle(
-                    kind: .primary, compact: false))
+                .buttonStyle(.borderedProminent)
                 .disabled(selectionCount == 0 || isBusy)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
+        // 导入栏全宽，材质背景满幅（含横屏
+        // 侧边安全区下不露边）。
+        .frame(maxWidth: AppTheme.pageMaxWidth)
         .frame(maxWidth: .infinity)
-        .padding(.bottom, 8)
-        // 底板不做液态玻璃卡片：渐变磨砂玻璃与下边
-        // 通上适配成一整片——满宽、顶部 56 淡入带
-        // （上淡下实）、向下延伸 114 到屏幕最底
-        // （Dock 背后），无卡片边框、无黑缝；导入
-        // 说明/三点/导入至/导入都在这片磨砂区内，
-        // Dock 浮其上（Dock 本身不改）。背景不挡
-        // 列表点按（淡入带压住的行仍可点/可滚出）。
-        .background {
-            GeometryReader { geometry in
-                importFrostedBackdrop
-                    .frame(width: geometry.size.width,
-                           height: geometry.size.height + 170)
-                    .offset(y: -56)
-            }
-            .allowsHitTesting(false)
-        }
-    }
-
-    /// 导入区渐变磨砂：ultraThinMaterial 磨砂模糊 +
-    /// 页面底色染色渐变（透明→0.45→0.88，上淡下实，
-    /// 深浅色自动：浅色为浅色磨砂），再用渐变遮罩
-    /// 把顶边淡没（0 全透→0.14 半→0.30 全实），
-    /// 与列表融成一片而不是贴一层卡片。
-    private var importFrostedBackdrop: some View {
-        ZStack {
-            Rectangle().fill(.ultraThinMaterial)
-            Rectangle().fill(
-                LinearGradient(
-                    stops: [
-                        .init(color: AppTheme.background
-                                .opacity(0), location: 0),
-                        .init(color: AppTheme.background
-                                .opacity(0.45), location: 0.35),
-                        .init(color: AppTheme.background
-                                .opacity(0.88), location: 1)],
-                    startPoint: .top, endPoint: .bottom))
-        }
-        .mask {
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0),
-                    .init(color: .black.opacity(0.55),
-                          location: 0.14),
-                    .init(color: .black, location: 0.30),
-                    .init(color: .black, location: 1)],
-                startPoint: .top, endPoint: .bottom)
-        }
+        .background(.ultraThinMaterial)
     }
 
     // MARK: 加载

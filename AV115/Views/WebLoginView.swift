@@ -36,11 +36,10 @@ struct WebLoginView: View {
                         .multilineTextAlignment(.leading)
                     Spacer()
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .liquidGlass(in: Capsule())
-                .padding(.horizontal, 12)
+                .padding(.horizontal)
                 .padding(.vertical, 8)
+
+                Divider()
 
                 if isWebReady {
                     Pan115WebView(
@@ -72,32 +71,24 @@ struct WebLoginView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    GlassCircleButton(systemImage: "xmark",
-                                      size: 44, badgeCount: 0) {
-                        dismiss()
-                    }
-                    .accessibilityLabel("取消")
+                    Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("登录完成") {
                         Task { await attemptLogin(auto: false) }
                     }
-                    .buttonStyle(GlassCapsuleButtonStyle(
-                        kind: .primary, compact: true))
                     .disabled(isVerifying)
                 }
                 ToolbarItem(placement: .bottomBar) {
                     Button("切换账号（清除网页登录状态）") {
                         Task { await clearWebCookiesAndReload() }
                     }
-                    .buttonStyle(GlassCapsuleButtonStyle(
-                        kind: .normal, compact: true))
+                    .font(.footnote)
                     .disabled(isVerifying)
                 }
             }
         }
         .immersiveStatusBar()
-        .liquidGlassTopEdge()
     }
 
     // MARK: - Cookie 提取与验证

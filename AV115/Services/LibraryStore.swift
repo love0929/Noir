@@ -41,36 +41,6 @@ struct FrameCoverResult {
     let fileName: String
     let width: Int
     let height: Int
-    /// 仅截帧不设主封面时回传的 JPEG（头像编辑用）。
-    var jpegData: Data? = nil
-}
-
-/// 长按演员批量补封面动作：刮削 / 截高清帧，二选一。
-enum ActressBatchCoverAction {
-    case scrape
-    case frame
-    var title: String {
-        switch self {
-        case .scrape: return "刮削归类影片"
-        case .frame: return "截高清帧归类影片"
-        }
-    }
-}
-
-/// 长按演员批量补封面计划：只处理没有封面缓存的条目。
-/// 元数据里有封面 URL、或有帧封面记录，但本地缓存文件
-/// 不存在，仍算没有封面缓存；任一可用本地封面缓存存在
-/// 就跳过。115 缩略图只有被用户选作主封面且本地缓存
-/// 存在才算有封面缓存。
-struct ActressBatchCoverPlan: Identifiable {
-    let actress: String
-    let action: ActressBatchCoverAction
-    let total: Int
-    let eligibleIDs: [String]
-    let skippedCoverCache: Int
-    let skippedNoCode: Int
-    var eligibleCount: Int { eligibleIDs.count }
-    var id: String { actress + "|" + action.title }
 }
 
 /// 全局状态：登录、扫描、刮削、缓存。
@@ -100,9 +70,6 @@ final class LibraryStore: ObservableObject {
     @Published var unmatchedSubtitles: [SubtitleFile] = [] {
         didSet { importedMarkVersion += 1 }
     }
-    /// 演员档案（分类 + 自定义头像），按演员名键控，
-    /// 持久化在本地缓存并随备份同步。
-    @Published var actressProfiles: [String: ActressProfile] = [:]
     /// 多女主待选主演员队列：刮削到双/多女主时
     /// 逐个排队弹窗，用户选定或跳过后出队。
     @Published var pendingLeadChoices: [LeadActressChoice] = []
@@ -117,10 +84,7 @@ final class LibraryStore: ObservableObject {
     // 全部观察视图重算 body；此前每次 body 都全量过滤/分组/
     // 排序整个媒体库（visible/failed/类型/女优/继续观看），
     // 库越大任何按键越卡。按数据版本缓存，版本不变直接复用。
-    /// 只读放开：演员页预计算名单靠它判断缓存失效
-    /// （entries 变化时 didSet 自增，视图 body 重算时
-    /// onChange 能比对到新旧值）。
-    private(set) var entriesVersion = 0
+    private var entriesVersion = 0
     private var progressVersion = 0
     private var importedFoldersVersion = 0
     private var cachedVisible: (version: Int, value: [LibraryEntry])?
@@ -161,30 +125,17 @@ final class LibraryStore: ObservableObject {
         return cids.contains(cid)
     }
 
-    /// 按条目身份取条目（entryID 或旧条目番号，缓存字典
-    /// O(1)；同番号拆分条目各取各的）。真番号作兜底键，
-    /// 兼容仍按番号调用的旧路径，身份键优先不被覆盖。
+    /// 按番号取条目（缓存字典 O(1)，详情页每次 body 访问很多次，
+    /// 此前每次都线性扫全库）。
     func entry(code: String) -> LibraryEntry? {
         if let cached = cachedEntryByCode,
            cached.version == entriesVersion {
             return cached.value[code]
         }
-        var byCode: [String: LibraryEntry] = [:]
-        for entry in entries where byCode[entry.id] == nil {
-            byCode[entry.id] = entry
-        }
-        for entry in entries where byCode[entry.code] == nil {
-            byCode[entry.code] = entry
-        }
+        let byCode = Dictionary(entries.map { ($0.code, $0) },
+                                uniquingKeysWith: { first, _ in first })
         cachedEntryByCode = (entriesVersion, byCode)
         return byCode[code]
-    }
-
-    /// 按身份键定位条目下标；找不到再按真番号兜底
-    /// （兼容刮削队列等仍传番号的旧路径）。
-    func entryIndex(identityOrCode key: String) -> Int? {
-        entries.firstIndex { $0.matchesIdentity(key) }
-            ?? entries.firstIndex { $0.code == key }
     }
 
     // MARK: - 网盘「已导入」标记
@@ -301,385 +252,6 @@ final class LibraryStore: ObservableObject {
         return isDriveItemImported(item) ? ("已导入", false) : nil
     }
 
-
-    // MARK: - 演员档案（分类 + 自定义头像）
-
-    func actressProfile(for name: String) -> ActressProfile? {
-        actressProfiles[name]
-    }
-
-    func actressCategory(
-        for name: String) -> ActressProfileCategory {
-        actressProfiles[name]?.category ?? .actress
-    }
-
-    func customAvatarKey(for name: String) -> String? {
-        actressProfiles[name]?.customAvatarKey
-    }
-
-    func setActressCategory(_ name: String,
-                            category: ActressProfileCategory) {
-        var profile = actressProfiles[name]
-            ?? ActressProfile(name: name)
-        profile.category = category
-        profile.categoryChosen = true
-        profile.updatedAt = Date()
-        actressProfiles[name] = profile
-        saveCache()
-    }
-
-    /// 保存自定义头像（已截好的方图 JPEG）。返回是否
-    /// 需要在保存后弹分类选择（分类尚未选过时为 true）。
-    @discardableResult
-    func saveCustomAvatar(name: String,
-                          jpegData: Data) throws -> Bool {
-        let key = "custom-avatar-" + UUID().uuidString
-        guard CoverCache.shared.storeCustomAvatar(
-            data: jpegData, key: key) else {
-            throw manualError("头像保存失败，请重试")
-        }
-        var profile = actressProfiles[name]
-            ?? ActressProfile(name: name)
-        let oldKey = profile.customAvatarKey
-        profile.customAvatarKey = key
-        profile.updatedAt = Date()
-        actressProfiles[name] = profile
-        if let oldKey, oldKey != key {
-            CoverCache.shared.removeCustomAvatar(key: oldKey)
-        }
-        bumpCoverRevision()
-        saveCache()
-        return !profile.categoryChosen
-    }
-
-    func deleteCustomAvatar(name: String) {
-        guard var profile = actressProfiles[name],
-              let key = profile.customAvatarKey else { return }
-        CoverCache.shared.removeCustomAvatar(key: key)
-        profile.customAvatarKey = nil
-        profile.updatedAt = Date()
-        actressProfiles[name] = profile
-        bumpCoverRevision()
-        saveCache()
-    }
-
-    /// 头像编辑用高清帧：优先已有高清帧封面原图（够大
-    /// 才用）；没有或太小则现截一帧（不改主封面）。失败
-    /// 抛错，绝不退回低清封面缩略图冒充编辑底图。
-    func hdFrameJPEGForAvatar(entry: LibraryEntry) async throws -> Data {
-        if entry.usesFrameCover,
-           let data = CoverCache.shared.cachedData(
-               for: CoverCache.frameCacheKey(for: entry.id)),
-           let size = CoverCache.pixelSize(of: data),
-           min(size.width, size.height) >= 720 {
-            return data
-        }
-        let files: [VideoFile]
-        if let frameID = entry.frameCoverFileID,
-           let file = entry.files.first(
-               where: { $0.id == frameID }) {
-            files = [file]
-        } else {
-            files = entry.files
-        }
-        let result = try await captureFrameCover(
-            code: entry.id, files: files,
-            applyAsMainCover: false)
-        guard let jpeg = result.jpegData,
-              let size = CoverCache.pixelSize(of: jpeg),
-              min(size.width, size.height) >= 480 else {
-            throw manualError(
-                "截到的帧分辨率太低，换一部影片再试")
-        }
-        return jpeg
-    }
-
-    // MARK: - 长按演员批量补封面（只处理没封面缓存的）
-
-    /// 条目是否有可用本地封面缓存：主封面/竖版海报/
-    /// 高清帧任一缓存文件存在且是有效图片即算有。
-    /// 身份键与真番号键都查（兼容 2.4.x 拆分条目按
-    /// entryID 存的缓存与 2.3.9 按番号存的缓存）。
-    /// 元数据封面 URL 或帧封面记录本身不算；用户选定
-    /// 的 115 主封面缓存存在才算，未选的 115 缩略图不算。
-    func hasLocalCoverCache(_ entry: LibraryEntry) -> Bool {
-        var keys = [entry.id, entry.code,
-                    CoverCache.thumbCacheKey(for: entry.id),
-                    CoverCache.thumbCacheKey(for: entry.code),
-                    CoverCache.frameCacheKey(for: entry.id),
-                    CoverCache.frameCacheKey(for: entry.code)]
-        if entry.usesPan115Cover {
-            keys.append(CoverCache.pan115CacheKey(for: entry.id))
-            keys.append(CoverCache.pan115CacheKey(for: entry.code))
-        }
-        return keys.contains {
-            CoverCache.shared.hasUsableCachedFile(for: $0)
-        }
-    }
-
-    /// 刮削可用的代表番号：手动匹配元数据番号优先，
-    /// 其次文件名番号。都没有返回 nil（刮削跳过计数）。
-    private func batchScrapeCode(
-        for entry: LibraryEntry) -> String? {
-        if entry.manuallyMatched,
-           let metadata = entry.metadata,
-           !metadata.isFilenameFallback,
-           !metadata.code.isEmpty {
-            return metadata.code
-        }
-        if let match = entry.files.compactMap({ $0.code })
-            .first(where: {
-                CodeExtractor.normalizeKey($0)
-                    == CodeExtractor.normalizeKey(entry.code)
-            }) {
-            return match
-        }
-        return entry.files.compactMap { $0.code }.first
-    }
-
-    /// 批量计划：范围是演员页该演员名下显示的全部条目
-    /// （手动归类优先、其次主演，与分组口径一致，含
-    /// 手动归类的没封面条目）。只收没有封面缓存的；
-    /// 刮削再剔除无番号的并计数。
-    func actressBatchCoverPlan(
-        actress: String,
-        action: ActressBatchCoverAction) -> ActressBatchCoverPlan {
-        let scoped = actressGroups.first {
-            $0.value == actress
-        }?.entries ?? entries.filter {
-            $0.effectiveCategoryActress == actress
-        }
-        var eligible: [String] = []
-        var skippedCover = 0
-        var skippedNoCode = 0
-        for entry in scoped {
-            if hasLocalCoverCache(entry) {
-                skippedCover += 1
-            } else if action == .scrape,
-                      batchScrapeCode(for: entry) == nil {
-                skippedNoCode += 1
-            } else {
-                eligible.append(entry.id)
-            }
-        }
-        return ActressBatchCoverPlan(
-            actress: actress, action: action,
-            total: scoped.count, eligibleIDs: eligible,
-            skippedCoverCache: skippedCover,
-            skippedNoCode: skippedNoCode)
-    }
-
-    var isActressBatchCoverBusy: Bool {
-        isScanning || isScraping || isBatchFrameCoverRunning
-            || isBackupWorking
-    }
-
-    /// 开始长按演员批量补封面。忙时不启动第二个任务；
-    /// 没有可处理的只报一句，不发任何刮削请求。
-    func startActressBatchCover(
-        actress: String, action: ActressBatchCoverAction) {
-        guard !isActressBatchCoverBusy else {
-            progressText = "正在导入/刮削/截帧，等完成后再批量处理「\(actress)」的影片。"
-            return
-        }
-        let plan = actressBatchCoverPlan(
-            actress: actress, action: action)
-        guard plan.eligibleCount > 0 else {
-            progressText = "「\(actress)」归类的 \(plan.total) 部影片都有封面缓存"
-                + (plan.skippedNoCode > 0
-                    ? "，另有 \(plan.skippedNoCode) 部没有封面缓存但无番号可刮削"
-                    : "")
-                + "，无需处理，未请求 JavDB。"
-            return
-        }
-        workTask?.cancel()
-        workTask = Task { [weak self] in
-            await self?.runActressBatchCover(plan: plan)
-        }
-    }
-
-    private func runActressBatchCover(
-        plan: ActressBatchCoverPlan) async {
-        isScraping = true
-        defer {
-            isScraping = false
-            pan115CoverReadStage = nil
-        }
-        var succeeded = 0
-        var failed = 0
-        var skippedCover = plan.skippedCoverCache
-        var skippedNoCode = plan.skippedNoCode
-        var loginStopped = false
-        let total = plan.eligibleIDs.count
-        for (offset, entryID) in plan.eligibleIDs.enumerated() {
-            if Task.isCancelled { break }
-            guard let index = entryIndex(identityOrCode: entryID)
-            else { failed += 1; continue }
-            let entry = entries[index]
-            // 执行前复查：期间已有封面缓存就跳过，绝不重刮/重截。
-            if hasLocalCoverCache(entry) {
-                skippedCover += 1
-                continue
-            }
-            switch plan.action {
-            case .scrape:
-                guard let scrapeCode = batchScrapeCode(for: entry)
-                else { skippedNoCode += 1; continue }
-                progressText = "正在为「\(plan.actress)」刮削没有封面缓存的影片"
-                    + "（\(offset + 1)/\(total)）：\(scrapeCode)…"
-                if await batchScrapeOne(entryID: entryID,
-                                        scrapeCode: scrapeCode) {
-                    succeeded += 1
-                } else {
-                    failed += 1
-                }
-                // 串行限速，降低触发 JavDB 风控的概率。
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-            case .frame:
-                progressText = "正在为「\(plan.actress)」截高清帧"
-                    + "（没有封面缓存，\(offset + 1)/\(total)）：\(entry.code)…"
-                do {
-                    _ = try await captureFrameCover(
-                        code: entry.id, files: entry.files)
-                    succeeded += 1
-                } catch let error as Pan115Error {
-                    if case .loginExpired = error {
-                        loginStopped = true
-                    } else if case .notLoggedIn = error {
-                        loginStopped = true
-                    } else {
-                        failed += 1
-                    }
-                } catch {
-                    failed += 1
-                }
-                if loginStopped { break }
-            }
-            if (offset + 1) % 5 == 0 { saveCache() }
-        }
-        saveCache()
-        bumpCoverRevision()
-        let verb = plan.action == .scrape ? "刮削" : "截高清帧"
-        var summary = "「\(plan.actress)」批量\(verb)完成："
-            + "成功 \(succeeded) 部"
-        if failed > 0 { summary += "，失败 \(failed) 部" }
-        summary += "，已有封面缓存跳过 \(skippedCover) 部"
-        if skippedNoCode > 0 {
-            summary += "，没有封面缓存但无番号跳过 \(skippedNoCode) 部"
-        }
-        if loginStopped {
-            summary += "。115 登录已失效，已停下，重新登录后可再试"
-        } else if Task.isCancelled {
-            summary += "（已取消，未处理的保持原样）"
-        }
-        summary += "。"
-        progressText = summary
-    }
-
-    /// 批量刮削单部：已有真实元数据封面 URL 时先只补下
-    /// 封面缓存（不请求 JavDB 刮削）；补不下来再走现有
-    /// 刮削链。成功保留手动归类/手动主演/文件夹；失败
-    /// 原条目原样保留。返回是否成功拿到封面缓存。
-    private func batchScrapeOne(entryID: String,
-                                scrapeCode: String) async -> Bool {
-        guard let index = entryIndex(identityOrCode: entryID)
-        else { return false }
-        let before = entries[index]
-        // 先补缓存：元数据有封面地址、只是本地文件没了。
-        if let metadata = before.metadata,
-           !metadata.isFilenameFallback {
-            var repaired = false
-            if let coverURL = metadata.coverURL, !coverURL.isEmpty,
-               await CoverCache.shared.download(
-                   urlString: coverURL, code: before.id,
-                   referer: metadata.coverReferer) != nil {
-                repaired = true
-            }
-            if let thumbURL = metadata.thumbURL, !thumbURL.isEmpty,
-               await CoverCache.shared.download(
-                   urlString: thumbURL,
-                   code: CoverCache.thumbCacheKey(for: before.id),
-                   referer: metadata.coverReferer) != nil {
-                repaired = true
-            }
-            if repaired {
-                if let current = entryIndex(
-                    identityOrCode: entryID) {
-                    entries[current].state = .success
-                }
-                clearMissingCoverPreferences(entryID: entryID)
-                return true
-            }
-            // 手动匹配不自动重刮覆盖用户匹配；封面补不
-            // 下来就报失败，留给用户手动换封面。
-            if before.manuallyMatched { return false }
-        }
-        do {
-            let metadata = try await scrapeOne(code: scrapeCode)
-            // scrapeOne 封面落在真番号键，复制到身份键，
-            // 拆分条目显示/下次判定都认自己的缓存。
-            if before.id != scrapeCode {
-                CoverCache.shared.copy(from: scrapeCode,
-                                       to: before.id)
-                CoverCache.shared.copy(
-                    from: CoverCache.thumbCacheKey(for: scrapeCode),
-                    to: CoverCache.thumbCacheKey(for: before.id))
-            }
-            guard let current = entryIndex(identityOrCode: entryID)
-            else { return false }
-            var merged = metadata
-            if let manual = entries[current].manualLeadActress,
-               !manual.isEmpty {
-                var actresses = merged.actresses.filter {
-                    $0.trimmingCharacters(
-                        in: .whitespacesAndNewlines) != manual
-                }
-                actresses.insert(manual, at: 0)
-                merged.actresses = actresses
-            }
-            // 文件名条目刮到真番号：番号更新为元数据番号，
-            // 身份键保留原样（无 entryID 时先固定旧身份），
-            // 封面缓存/进度/归类不串到同番号兄弟条目。
-            if CodeExtractor.normalizeKey(entries[current].code)
-                != CodeExtractor.normalizeKey(merged.code) {
-                if entries[current].entryID == nil {
-                    entries[current].entryID = entries[current].id
-                }
-                entries[current].code = merged.code
-            }
-            entries[current].metadata = merged
-            entries[current].state = .success
-            // 手动归类/文件夹不动；没缓存的帧/115 封面
-            // 偏好清掉，让新刮到的封面能显示。
-            clearMissingCoverPreferences(entryID: entryID)
-            return hasLocalCoverCache(entries[current])
-        } catch {
-            return false
-        }
-    }
-
-    /// 清掉指向缺失缓存的帧/115 主封面偏好，避免新封面
-    /// 被一个没图的偏好挡住显示。
-    private func clearMissingCoverPreferences(entryID: String) {
-        guard let index = entryIndex(identityOrCode: entryID)
-        else { return }
-        let entry = entries[index]
-        if entry.usesFrameCover,
-           !CoverCache.shared.hasUsableCachedFile(
-               for: CoverCache.frameCacheKey(for: entry.id)),
-           !CoverCache.shared.hasUsableCachedFile(
-               for: CoverCache.frameCacheKey(for: entry.code)) {
-            entries[index].frameCoverFileID = nil
-        }
-        if entry.usesPan115Cover,
-           !CoverCache.shared.hasUsableCachedFile(
-               for: CoverCache.pan115CacheKey(for: entry.id)),
-           !CoverCache.shared.hasUsableCachedFile(
-               for: CoverCache.pan115CacheKey(for: entry.code)) {
-            entries[index].preferredPan115CoverFileID = nil
-        }
-    }
-
     // MARK: - 主演女优（手动选定/批量修改）
 
     /// 把某条目的主演定为 name：写手动主演标记，并把名字
@@ -691,7 +263,7 @@ final class LibraryStore: ObservableObject {
         let name = rawName.trimmingCharacters(
             in: .whitespacesAndNewlines)
         guard !name.isEmpty,
-              let index = entryIndex(identityOrCode: code)
+              let index = entries.firstIndex(where: { $0.code == code })
         else { return false }
         entries[index].manualLeadActress = name
         entries[index].manualLeadActressUpdatedAt = Date()
@@ -784,7 +356,7 @@ final class LibraryStore: ObservableObject {
         guard !name.isEmpty, !codes.isEmpty else { return 0 }
         var changed = 0
         for index in entries.indices
-        where codes.contains(entries[index].id) {
+        where codes.contains(entries[index].code) {
             entries[index].manualCategoryActress = name
             entries[index].manualCategoryUpdatedAt = Date()
             entries[index].uncategorizedFolderID = nil
@@ -811,7 +383,7 @@ final class LibraryStore: ObservableObject {
             entries[index].state = .success
             if renameLead {
                 _ = setLeadActress(
-                    code: entries[index].id, name: name)
+                    code: entries[index].code, name: name)
             }
             changed += 1
         }
@@ -848,10 +420,10 @@ final class LibraryStore: ObservableObject {
     /// 刮削到双/多女主时排队等用户选主演员；
     /// 已手动定过主演或已确认过的的不再弹窗。
     func enqueueLeadChoiceIfNeeded(code: String) {
-        guard let entryIndex = entryIndex(identityOrCode: code),
-              entries[entryIndex].manualLeadActress == nil,
-              entries[entryIndex].leadActressConfirmed != true,
-              let metadata = entries[entryIndex].metadata,
+        guard let entry = entries.first(where: { $0.code == code }),
+              entry.manualLeadActress == nil,
+              entry.leadActressConfirmed != true,
+              let metadata = entry.metadata,
               !metadata.isFilenameFallback
         else { return }
         var seen = Set<String>()
@@ -859,24 +431,22 @@ final class LibraryStore: ObservableObject {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
         guard actresses.count > 1,
-              !pendingLeadChoices.contains(
-                  where: { $0.matchesIdentity(entries[entryIndex].id) })
+              !pendingLeadChoices.contains(where: { $0.code == code })
         else { return }
         pendingLeadChoices.append(LeadActressChoice(
-            code: entries[entryIndex].id, title: metadata.title,
-            actresses: actresses,
-            displayCode: entries[entryIndex].code))
+            code: code, title: metadata.title, actresses: actresses))
     }
 
     /// 用户选定主演员（name 非 nil）或跳过（nil：暂用
     /// 第一位并标记已确认，不再重复弹窗）。出队下一部。
     func resolveLeadChoice(code: String, name: String?) {
-        pendingLeadChoices.removeAll { $0.matchesIdentity(code) }
+        pendingLeadChoices.removeAll { $0.code == code }
         if let name {
             if setLeadActress(code: code, name: name) {
                 saveCache()
             }
-        } else if let index = entryIndex(identityOrCode: code) {
+        } else if let index = entries.firstIndex(
+                    where: { $0.code == code }) {
             entries[index].leadActressConfirmed = true
             saveCache()
         }
@@ -1123,7 +693,7 @@ final class LibraryStore: ObservableObject {
         }
         var moved = 0
         for index in entries.indices
-        where codes.contains(entries[index].id)
+        where codes.contains(entries[index].code)
             && entries[index].uncategorizedFolderID != folderID {
             entries[index].uncategorizedFolderID = folderID
             moved += 1
@@ -1141,7 +711,7 @@ final class LibraryStore: ObservableObject {
     /// 播放时发现内嵌字幕轨后补标「有字幕」：只写一次，
     /// 已标/已匹配外挂字幕的不重复存盘。
     func markEmbeddedSubtitles(code: String) {
-        guard let index = entryIndex(identityOrCode: code),
+        guard let index = entries.firstIndex(where: { $0.code == code }),
               entries[index].hasEmbeddedSubtitles != true
         else { return }
         entries[index].hasEmbeddedSubtitles = true
@@ -1178,9 +748,9 @@ final class LibraryStore: ObservableObject {
         if !subtitled.isEmpty {
             if let index = value.firstIndex(
                 where: { $0.value == LibraryEntry.subtitleTagName }) {
-                let existing = Set(value[index].entries.map { $0.id })
+                let existing = Set(value[index].entries.map { $0.code })
                 value[index].entries += subtitled.filter {
-                    !existing.contains($0.id)
+                    !existing.contains($0.code)
                 }
                 let group = value.remove(at: index)
                 value.insert(group, at: 0)
@@ -1235,18 +805,18 @@ final class LibraryStore: ObservableObject {
     @discardableResult
     func deleteEntries(codes: Set<String>) -> Int {
         guard !codes.isEmpty, !isScanning, !isScraping else { return 0 }
-        let removed = entries.filter { codes.contains($0.id) }
+        let removed = entries.filter { codes.contains($0.code) }
         guard !removed.isEmpty else { return 0 }
-        entries.removeAll { codes.contains($0.id) }
+        entries.removeAll { codes.contains($0.code) }
         for entry in removed {
-            playbackProgressByCode.removeValue(forKey: entry.id)
-            CoverCache.shared.remove(code: entry.id)
+            playbackProgressByCode.removeValue(forKey: entry.code)
+            CoverCache.shared.remove(code: entry.code)
             CoverCache.shared.remove(
-                code: CoverCache.thumbCacheKey(for: entry.id))
+                code: CoverCache.thumbCacheKey(for: entry.code))
             CoverCache.shared.remove(
-                code: CoverCache.pan115CacheKey(for: entry.id))
+                code: CoverCache.pan115CacheKey(for: entry.code))
             CoverCache.shared.remove(
-                code: CoverCache.frameCacheKey(for: entry.id))
+                code: CoverCache.frameCacheKey(for: entry.code))
         }
         CoverImageLoader.clearMemoryCache()
         saveCache()
@@ -1262,7 +832,7 @@ final class LibraryStore: ObservableObject {
     @discardableResult
     func setPreferredPan115Cover(code: String,
                                  fileID: String?) async throws -> String {
-        guard let index = entryIndex(identityOrCode: code)
+        guard let index = entries.firstIndex(where: { $0.code == code })
         else { throw manualError("条目不存在，请重新扫描") }
         guard let fileID else {
             // 切回刮削封面：115 与视频帧两种本地主封面都清。
@@ -1328,7 +898,8 @@ final class LibraryStore: ObservableObject {
     /// （与视频帧封面互斥，选 115 清帧）。
     private func applyPan115Cover(code: String,
                                   fileID: String) throws {
-        guard let current = entryIndex(identityOrCode: code) else {
+        guard let current = entries.firstIndex(
+            where: { $0.code == code }) else {
             throw manualError("条目不存在，请重新扫描")
         }
         entries[current].preferredPan115CoverFileID = fileID
@@ -1366,89 +937,43 @@ final class LibraryStore: ObservableObject {
     private var batchFrameCoverCancelled = false
     /// 正在批量截帧的番号（手动读取同条时避让）。
     private(set) var batchFrameCoverCurrentCode: String?
-    /// 设置点「批量截高清帧封面」的跳转请求：切到
-    /// 未归类页并弹出手动选择页（不再直接全量跑）。
-    /// 未归类页呈现选择页后清掉，避免切回来重复弹。
-    @Published var batchFrameSelectionPending = false
 
-    func requestBatchFrameSelection() {
-        batchFrameSelectionPending = true
-        selectedTab = 4
-    }
-
-    /// 手动批量截高清帧作主封面：用户点按钮就执行，
-    /// 当前范围全部影片串行逐个截，不管已有高清封面/
-    /// 帧封面，截成功才覆盖旧封面，失败保留旧封面并
-    /// 汇总，可取消。只改这个未归类按钮的范围，演员
-    /// 长按批量（没封面缓存才处理）与导入截帧不变。
+    /// 手动批量截高清帧作主封面：对未识别且无封面/只有
+    /// 115 小图、还没帧封面的影片串行逐个截，已有帧封面
+    /// 跳过，失败跳过并汇总，可取消。
     /// - Parameter folderID: nil 截全部未归类（含文件夹内），
-    ///   非 nil 只截该文件夹（含子文件夹）内的全部影片。
+    ///   非 nil 只截该文件夹内的。
     func startBatchFrameCovers(folderID: String? = nil) {
-        guard batchFrameCoverPreflight() else { return }
-        // 文件夹页批量截帧含全部子文件夹里的影片。
-        let subtree = folderID.map {
-            uncategorizedFolderSubtreeIDs($0)
-        }
-        // 范围只按所在位置定，不再按有没有封面筛：
-        // 文件夹页 = 该文件夹子树全部影片；未归类主页 =
-        // 全部未归类（未识别散片 + 各文件夹内影片）。
-        // 无 pickcode 的文件取不到直链，计入跳过不入队。
-        let scoped = entries.filter { entry in
-            if let subtree {
-                guard let id = entry.uncategorizedFolderID,
-                      subtree.contains(id) else { return false }
-            } else {
-                guard !entry.isIdentified
-                    || entry.uncategorizedFolderID != nil
-                else { return false }
-            }
-            return true
-        }
-        beginBatchFrameCovers(codes: scoped.filter {
-            $0.files.contains { !$0.pickcode.isEmpty }
-        }.map { $0.id })
-    }
-
-    /// 手动选择批量截帧（设置入口跳未归类勾选后调用）：
-    /// 只处理已选条目集合（按条目 id 去重，库内顺序
-    /// 入队），语义与全量一致：已有封面也重截、成功
-    /// 才覆盖、失败留旧、可取消、进度/汇总同一套。
-    func startBatchFrameCovers(entryIDs: Set<String>) {
-        guard batchFrameCoverPreflight() else { return }
-        let codes = entries.filter {
-            entryIDs.contains($0.id)
-                && $0.files.contains { !$0.pickcode.isEmpty }
-        }.map { $0.id }
-        beginBatchFrameCovers(codes: codes)
-    }
-
-    /// 批量截帧前置检查（运行中/未登录/导入刮削中
-    /// 不跑并给出提示），全量与手动选择共用。
-    private func batchFrameCoverPreflight() -> Bool {
-        guard batchFrameCoverTask == nil else { return false }
+        guard batchFrameCoverTask == nil else { return }
         guard isLoggedIn else {
             batchFrameCoverProgressText = "请先登录 115，再批量截高清帧。"
-            return false
+            return
         }
         guard !isScanning, !isScraping else {
             batchFrameCoverProgressText =
                 "正在导入/刮削，等完成后再批量截高清帧。"
-            return false
+            return
         }
-        return true
-    }
-
-    private func beginBatchFrameCovers(codes: [String]) {
+        // 文件夹页批量截帧含全部子文件夹里的影片。
+        let subtree = folderID.map {
+            uncategorizedFolderSubtreeIDs($0)
+        }
+        let codes = entries.filter { entry in
+            if let subtree {
+                guard let id = entry.uncategorizedFolderID,
+                      subtree.contains(id) else { return false }
+            }
+            return needsBatchFrameCover(entry)
+        }.map { $0.code }
         guard !codes.isEmpty else {
             batchFrameCoverProgressText =
-                "当前范围没有可截帧的影片。"
+                "没有需要截帧的影片（已有高清封面或帧封面）。"
             return
         }
         batchFrameCoverCancelled = false
         isBatchFrameCoverRunning = true
         batchFrameCoverProgressText =
-            "准备批量截高清帧封面，共 \(codes.count) 部"
-            + "（已有封面也会重新截、成功才覆盖）…"
+            "准备批量截高清帧封面，共 \(codes.count) 部…"
         batchFrameCoverTask = Task { [weak self] in
             await self?.runBatchFrameCoverQueue(codes)
         }
@@ -1476,8 +1001,8 @@ final class LibraryStore: ObservableObject {
         if entry.metadata?.isFilenameFallback == true
             || entry.usesPan115Cover {
             let key = entry.usesPan115Cover
-                ? CoverCache.pan115CacheKey(for: entry.id)
-                : entry.id
+                ? CoverCache.pan115CacheKey(for: entry.code)
+                : entry.code
             // 只读文件头判尺寸（ImageIO 读头），不把封面
             // 全图读进内存卡主线程。
             if let handle = try? FileHandle(
@@ -1502,13 +1027,8 @@ final class LibraryStore: ObservableObject {
             if batchFrameCoverCancelled || Task.isCancelled {
                 break
             }
-            // 队列里不再按封面复筛：入队即执行，只有条目
-            // 已被删/文件没了 pickcode/正被手动读取占用
-            // 才跳过。截帧失败 captureFrameCover 不写
-            // 封面，旧封面原样保留。
-            guard let entry = entry(code: code),
-                  entry.files.contains(
-                      where: { !$0.pickcode.isEmpty }),
+            guard let entry = entries.first(where: { $0.code == code }),
+                  needsBatchFrameCover(entry),
                   !pan115ThumbBackfillCodes.contains(code)
             else {
                 skipped += 1
@@ -1576,7 +1096,7 @@ final class LibraryStore: ObservableObject {
     @discardableResult
     func backfillPan115Thumbs(
         code: String) async throws -> Pan115CoverReadOutcome {
-        guard let entry = entry(code: code)
+        guard let entry = entries.first(where: { $0.code == code })
         else { throw manualError("条目不存在，请重新扫描") }
         // 已有封面时手动点也重新读取最新生成封面并覆盖回填。
         let missing = entry.files
@@ -1719,7 +1239,7 @@ final class LibraryStore: ObservableObject {
                     file.parentCID = hit.cid
                 }
                 newEntries[entryIndex].files[fileIndex] = file
-                if newEntries[entryIndex].id == entry.id {
+                if newEntries[entryIndex].code == code {
                     updatedCount += 1
                 }
             }
@@ -1748,17 +1268,14 @@ final class LibraryStore: ObservableObject {
         // 115 生成封面多为小图，宽度 <1000px 拉满详情
         // 头图必糊（实测），改截高清视频帧作主封面；
         // ≥1000px 才用 115 封面。强制重下覆盖磁盘旧图。
-        guard let refreshed = self.entry(code: code)
+        guard let refreshed = entries.first(where: { $0.code == code })
         else { throw manualError("条目不存在，请重新扫描") }
-        let preferredFileID = refreshed.preferredPan115CoverFileID
-        let preferredTarget: VideoFile? = refreshed.files.first { file in
-            file.id == preferredFileID
-                && !(file.thumbURL ?? "").isEmpty
+        let target = refreshed.files.first {
+            $0.id == refreshed.preferredPan115CoverFileID
+                && !($0.thumbURL ?? "").isEmpty
+        } ?? refreshed.files.first {
+            !($0.thumbURL ?? "").isEmpty
         }
-        let fallbackTarget: VideoFile? = refreshed.files.first { file in
-            !(file.thumbURL ?? "").isEmpty
-        }
-        let target: VideoFile? = preferredTarget ?? fallbackTarget
         guard let target, let thumb = target.thumbURL else {
             saveCache()
             throw manualError("从 115 读到了封面，但没能匹配到该影片"
@@ -1827,8 +1344,7 @@ final class LibraryStore: ObservableObject {
     /// 方便截图。登录类错误直接透传。
     private func captureFrameCover(
         code: String,
-        files: [VideoFile],
-        applyAsMainCover: Bool = true) async throws -> FrameCoverResult {
+        files: [VideoFile]) async throws -> FrameCoverResult {
         let ordered = files.filter { $0.isPlayableByAVPlayer }
             + files.filter { !$0.isPlayableByAVPlayer }
         let candidates = ordered.filter { !$0.pickcode.isEmpty }
@@ -1919,26 +1435,13 @@ final class LibraryStore: ObservableObject {
             // 截到帧后落盘并设为主封面（AV/VLC 两路共用）；
             // 图片校验失败返回 nil，调用方记原因继续下一路。
             func applyFrame(jpeg: Data) throws -> FrameCoverResult? {
-                // 头像编辑只要高清帧原图：不落主封面缓存、
-                // 不改条目主封面选择，JPEG 直接回传。
-                if !applyAsMainCover {
-                    guard CoverCache.isImageData(jpeg) else {
-                        return nil
-                    }
-                    let size = CoverCache.pixelSize(of: jpeg)
-                    return FrameCoverResult(
-                        fileName: file.name,
-                        width: size?.width ?? 0,
-                        height: size?.height ?? 0,
-                        jpegData: jpeg)
-                }
                 guard CoverCache.shared.store(
                     data: jpeg,
                     code: CoverCache.frameCacheKey(for: code))
                 else { return nil }
                 // 截帧期间条目可能已被删除/改番号，重新定位。
-                guard let entryIndex = entryIndex(
-                    identityOrCode: code) else {
+                guard let entryIndex = entries.firstIndex(
+                    where: { $0.code == code }) else {
                     throw manualError("条目不存在，请重新扫描")
                 }
                 entries[entryIndex].frameCoverFileID = file.id
@@ -2255,115 +1758,6 @@ final class LibraryStore: ObservableObject {
             unmatchedSubtitles.append(subtitle)
         }
 
-        // 核对页摘出的文件不参与本次分组：正常导入/重扫
-        // 只刷新它在未归类条目里的文件信息与字幕，绝不
-        // 按番号自动并回原归类条目（以最后一次查重为准）。
-        // importedKeys 仍包含它们，扫描同步清理不会误删。
-        let allScannedVideos = videos
-        var protectedEntryIDByKey: [String: String] = [:]
-        for entry in entries where entry.checkExtracted {
-            for file in entry.files {
-                for key in Self.checkFileKeys(for: file) {
-                    protectedEntryIDByKey[key] = entry.id
-                }
-            }
-        }
-        if !protectedEntryIDByKey.isEmpty {
-            var unprotected: [VideoFile] = []
-            for video in videos {
-                let keys = Self.checkFileKeys(for: video)
-                guard let protectedID = keys.lazy
-                    .compactMap({ protectedEntryIDByKey[$0] })
-                    .first,
-                      let entryIndex = entries.firstIndex(
-                          where: { $0.id == protectedID }),
-                      let fileIndex = entries[entryIndex].files
-                          .firstIndex(where: {
-                              !Self.checkFileKeys(for: $0)
-                                  .isDisjoint(with: keys)
-                          })
-                else {
-                    unprotected.append(video)
-                    continue
-                }
-                var refreshed = video
-                if refreshed.lastScanRootCID == nil {
-                    // 直接勾选单个文件没扫字幕：保留已挂字幕
-                    // 与扫描根归属，只刷新文件信息。
-                    if (refreshed.subtitles ?? []).isEmpty {
-                        refreshed.subtitles =
-                            entries[entryIndex].files[fileIndex]
-                                .subtitles
-                    }
-                    refreshed.lastScanRootCID =
-                        entries[entryIndex].files[fileIndex]
-                            .lastScanRootCID
-                }
-                entries[entryIndex].files[fileIndex] = refreshed
-            }
-            videos = unprotected
-        }
-
-        var uncategorizedAddedFiles = 0
-        // 导入至未归类：不刮削、不截帧/封面。新文件逐个
-        // 独立条目以文件名进未归类（同番号也不合并，等
-        // 用户自己修改匹配）；已经在任何条目里的文件
-        // （已识别/已归类/已在未归类）绝不拽出降级、
-        // 不覆盖信息封面分类，只把本次匹配到的字幕
-        // 并集补挂上去。核对摘出文件已在上面单独刷新。
-        var uncategorizedSkippedExisting = 0
-        if mode == .uncategorized {
-            var existingLocationByKey: [String: (entry: Int,
-                                                  file: Int)] = [:]
-            for (entryIndex, entry) in entries.enumerated() {
-                for (fileIndex, file) in entry.files.enumerated() {
-                    for key in Self.checkFileKeys(for: file)
-                    where existingLocationByKey[key] == nil {
-                        existingLocationByKey[key] =
-                            (entryIndex, fileIndex)
-                    }
-                }
-            }
-            for video in videos {
-                let keys = Self.checkFileKeys(for: video)
-                if let location = keys.lazy
-                    .compactMap({ existingLocationByKey[$0] })
-                    .first {
-                    uncategorizedSkippedExisting += 1
-                    // 只补字幕挂载（并集），其余一律不动。
-                    let newSubtitles = video.subtitles ?? []
-                    if !newSubtitles.isEmpty {
-                        var merged = entries[location.entry]
-                            .files[location.file].subtitles ?? []
-                        var known = Set(merged.map { $0.dedupeKey })
-                        for subtitle in newSubtitles
-                        where known.insert(
-                            subtitle.dedupeKey).inserted {
-                            merged.append(subtitle)
-                        }
-                        entries[location.entry]
-                            .files[location.file].subtitles = merged
-                    }
-                    continue
-                }
-                var entry = LibraryEntry(
-                    entryID: UUID().uuidString,
-                    code: video.code
-                        ?? Self.filenameTitle(for: video),
-                    files: [video], metadata: nil,
-                    state: .pending)
-                // 文件名兜底元数据但不带任何封面 URL：
-                // 不下载 115 图、不截帧，海报走占位，
-                // 用户之后在修改匹配里自己处理。
-                entry.metadata = filenameFallbackMetadata(
-                    for: entry, includeCover: false)
-                entry.state = .success
-                entries.append(entry)
-                uncategorizedAddedFiles += 1
-            }
-            videos = []
-        }
-
         // 手动匹配条目按文件找回：文件名提取的番号可能与用户改的
         // 番号不同（甚至提取不到），增量导入不能把手动结果冲掉。
         var manualEntryByFileKey: [String: LibraryEntry] = [:]
@@ -2392,7 +1786,7 @@ final class LibraryStore: ObservableObject {
 
         // 增量合并：已有条目原样保留，只把新文件并进去（去重）；
         // 新番号建待刮削条目。旧元数据番号不一致的历史错刮丢弃重刮。
-        var addedFiles = uncategorizedAddedFiles
+        var addedFiles = 0
         var touchedCodes: Set<String> = []
         for (code, files) in grouped {
             touchedCodes.insert(code)
@@ -2437,16 +1831,7 @@ final class LibraryStore: ObservableObject {
 
         // 无番号文件已按文件名入库（见上），不再进未识别列表；
         // 若旧缓存里同文件还在未识别列表，移出避免重复出现。
-        // 含核对摘出受保护文件：扫描同步清理与未识别
-        // 移出都按全部扫到文件算，摘出条目不会被误删。
-        var importedKeys = Set(allScannedVideos.flatMap {
-            Self.checkFileKeys(for: $0) + [$0.dedupeKey]
-        })
-        for entry in entries where entry.checkExtracted {
-            for file in entry.files {
-                importedKeys.insert(file.dedupeKey)
-            }
-        }
+        let importedKeys = Set(videos.map { $0.dedupeKey })
         unrecognizedFiles.removeAll { importedKeys.contains($0.dedupeKey) }
 
         // 按最近一次扫描同步：本次扫描范围内（扫描根目录
@@ -2550,18 +1935,6 @@ final class LibraryStore: ObservableObject {
             // 只刮本次导入涉及的未达标/缺封面番号，
             // 已刮削的保留缓存。
             await scrapePending(onlyCodes: touchedCodes)
-        case .uncategorized:
-            // 不刮削不截帧：新文件已逐个进未归类，
-            // 已在库的跳过只补字幕，文案不提刮削封面。
-            progressText = "导入完成：新增 \(uncategorizedAddedFiles) "
-                + "个文件到未归类"
-                + (uncategorizedSkippedExisting > 0
-                   ? "，已在库跳过 "
-                       + "\(uncategorizedSkippedExisting) 个"
-                   : "")
-                + syncNote
-                + "，未归类共 \(uncategorizedCount) 部，"
-                + "自己去修改匹配即可"
         case .frameCover:
             // 不刮削：本次导入的未识别条目逐个截高清帧
             // 作封面（已有高清/帧封面的跳过），进未归类。
@@ -2576,7 +1949,7 @@ final class LibraryStore: ObservableObject {
         codes: Set<String>) async {
         let targets = entries.filter {
             codes.contains($0.code) && needsBatchFrameCover($0)
-        }.map { $0.id }
+        }.map { $0.code }
         guard !targets.isEmpty else {
             progressText = "导入完成：影片已进未归类，封面无需截帧"
                 + "（已有高清封面），媒体库共 \(entries.count) 部影片"
@@ -2587,7 +1960,8 @@ final class LibraryStore: ObservableObject {
         var loginStopped = false
         for (index, code) in targets.enumerated() {
             if Task.isCancelled { break }
-            guard let entry = entry(code: code) else { continue }
+            guard let entry = entries.first(
+                where: { $0.code == code }) else { continue }
             progressText = "正在截取高清帧封面（第 \(index + 1) 部"
                 + "/共 \(targets.count) 部）…"
             do {
@@ -2819,8 +2193,7 @@ final class LibraryStore: ObservableObject {
         // 封面文件缺失时补下封面。
         let pendingCodes = entries
             .filter { entry in
-                if let onlyCodes, !onlyCodes.contains(entry.code),
-                   !onlyCodes.contains(entry.id) { return false }
+                if let onlyCodes, !onlyCodes.contains(entry.code) { return false }
                 if entry.manuallyMatched {
                     return entry.isLibraryVisible
                         && !CoverCache.shared.hasCachedFile(for: entry.posterCacheKey)
@@ -2835,7 +2208,7 @@ final class LibraryStore: ObservableObject {
                 return !entry.isLibraryVisible
                     || !CoverCache.shared.hasCachedFile(for: entry.posterCacheKey)
             }
-            .map { $0.id }
+            .map { $0.code }
         guard !pendingCodes.isEmpty else {
             progressText = "全部影片已刮削完成"
             // 手动刮削触发：顺带同步女优大头照（只补头像）。
@@ -2853,25 +2226,24 @@ final class LibraryStore: ObservableObject {
                 saveCache()
                 return
             }
-            let displayCode = entry(code: code)?.code ?? code
-            progressText = "正在刮削 \(displayCode)（\(done + 1)/\(pendingCodes.count)）…"
+            progressText = "正在刮削 \(code)（\(done + 1)/\(pendingCodes.count)）…"
             do {
                 // 已有成功元数据、只是封面文件缺失：按已存封面地址补下即可。
-                if let entry = entry(code: code),
+                if let entry = entries.first(where: { $0.code == code }),
                    entry.isLibraryVisible, let metadata = entry.metadata,
                    !metadata.isFilenameFallback {
                     var repaired = false
                     // 发售封面与竖版海报图分开缓存，缺哪张补哪张。
                     if let coverURL = metadata.coverURL, !coverURL.isEmpty,
                        await CoverCache.shared.download(
-                           urlString: coverURL, code: entry.id,
+                           urlString: coverURL, code: code,
                            referer: metadata.coverReferer) != nil {
                         repaired = true
                     }
                     if let thumbURL = metadata.thumbURL, !thumbURL.isEmpty,
                        await CoverCache.shared.download(
                            urlString: thumbURL,
-                           code: CoverCache.thumbCacheKey(for: entry.id),
+                           code: CoverCache.thumbCacheKey(for: code),
                            referer: metadata.coverReferer) != nil {
                         repaired = true
                     }
@@ -2888,18 +2260,12 @@ final class LibraryStore: ObservableObject {
                         continue
                     }
                 }
-                let wasFilenameFallback = entry(code: code)?
+                let wasFilenameFallback = entries
+                    .first(where: { $0.code == code })?
                     .metadata?.isFilenameFallback == true
                 let metadata = try await scrapeOne(
-                    code: displayCode,
-                    forceCoverDownload: wasFilenameFallback)
-                if displayCode != code {
-                    CoverCache.shared.copy(from: displayCode, to: code)
-                    CoverCache.shared.copy(
-                        from: CoverCache.thumbCacheKey(for: displayCode),
-                        to: CoverCache.thumbCacheKey(for: code))
-                }
-                if let index = entryIndex(identityOrCode: code) {
+                    code: code, forceCoverDownload: wasFilenameFallback)
+                if let index = entries.firstIndex(where: { $0.code == code }) {
                     // 手动主演不被刮削覆盖：新元数据名单把
                     // 手动主演移回第一位。
                     var merged = metadata
@@ -2917,11 +2283,13 @@ final class LibraryStore: ObservableObject {
                 }
                 // 双/多女主：排队弹窗选主演员（跳过用第一位）。
                 enqueueLeadChoiceIfNeeded(code: code)
-                if displayCode != code {
-                    CoverCache.shared.copy(from: displayCode, to: code)
-                    CoverCache.shared.copy(
-                        from: CoverCache.thumbCacheKey(for: displayCode),
-                        to: CoverCache.thumbCacheKey(for: code))
+                if let coverURL = metadata.coverURL, !coverURL.isEmpty {
+                    await CoverCache.shared.download(urlString: coverURL, code: code)
+                }
+                if let thumbURL = metadata.thumbURL, !thumbURL.isEmpty {
+                    await CoverCache.shared.download(
+                        urlString: thumbURL,
+                        code: CoverCache.thumbCacheKey(for: code))
                 }
             } catch is CancellationError {
                 saveCache()
@@ -2961,9 +2329,7 @@ final class LibraryStore: ObservableObject {
     /// 组装文件名兜底元数据：标题=首个视频文件名（去扩展名），
     /// 封面优先已有元数据封面，其次 115 生成图；无 115 封面时
     /// coverURL 为 nil，显示层走占位图。
-    private func filenameFallbackMetadata(
-        for entry: LibraryEntry,
-        includeCover: Bool = true) -> MovieMetadata {
+    private func filenameFallbackMetadata(for entry: LibraryEntry) -> MovieMetadata {
         let title = entry.files.first.map { Self.filenameTitle(for: $0) }
             ?? entry.code
         let existingCover = entry.metadata.flatMap { metadata -> String? in
@@ -2976,8 +2342,7 @@ final class LibraryStore: ObservableObject {
         return MovieMetadata(
             code: entry.code,
             title: title,
-            coverURL: includeCover
-                ? (existingCover ?? panThumb) : nil,
+            coverURL: existingCover ?? panThumb,
             thumbURL: nil,
             actresses: [],
             releaseDate: nil,
@@ -2999,16 +2364,15 @@ final class LibraryStore: ObservableObject {
     /// 把条目落为文件名兜底并进媒体库；有 115 生成封面时下载
     /// 落盘到现有封面缓存（番号键），离线可看。手动匹配条目不覆盖。
     private func applyFilenameFallback(code: String) async {
-        guard let index = entryIndex(identityOrCode: code),
+        guard let index = entries.firstIndex(where: { $0.code == code }),
               !entries[index].manuallyMatched else { return }
         let metadata = filenameFallbackMetadata(for: entries[index])
         entries[index].metadata = metadata
         entries[index].state = .success
-        let identity = entries[index].id
         if let coverURL = metadata.coverURL, !coverURL.isEmpty,
-           !CoverCache.shared.hasCachedFile(for: identity) {
+           !CoverCache.shared.hasCachedFile(for: code) {
             await CoverCache.shared.download(
-                urlString: coverURL, code: identity,
+                urlString: coverURL, code: code,
                 referer: "https://115.com/")
         }
     }
@@ -3079,11 +2443,7 @@ final class LibraryStore: ObservableObject {
     func scrapeOne(code: String,
                    forceCoverDownload: Bool = false,
                    downloadCovers: Bool = true,
-                   javDBOnly: Bool = false,
-                   coverCacheKey: String? = nil) async throws -> MovieMetadata {
-        // 同番号单独保留时封面下到条目独立身份键，
-        // 不覆盖同番号兄弟条目的封面缓存。
-        let coverKey = coverCacheKey ?? code
+                   javDBOnly: Bool = false) async throws -> MovieMetadata {
         var reasons: [String] = []
 
         // 候选源按顺序尝试；封面下载校验不过也算该源失败，继续下一源，
@@ -3109,7 +2469,7 @@ final class LibraryStore: ObservableObject {
                 if downloadCovers,
                    let coverURL = metadata.coverURL, !coverURL.isEmpty,
                    await CoverCache.shared.download(
-                       urlString: coverURL, code: coverKey,
+                       urlString: coverURL, code: code,
                        referer: metadata.coverReferer,
                        force: forceCoverDownload) != nil {
                     coverOK = true
@@ -3118,7 +2478,7 @@ final class LibraryStore: ObservableObject {
                    let thumbURL = metadata.thumbURL, !thumbURL.isEmpty,
                    await CoverCache.shared.download(
                        urlString: thumbURL,
-                       code: CoverCache.thumbCacheKey(for: coverKey),
+                       code: CoverCache.thumbCacheKey(for: code),
                        referer: metadata.coverReferer,
                        force: forceCoverDownload) != nil {
                     coverOK = true
@@ -3229,10 +2589,9 @@ final class LibraryStore: ObservableObject {
         var downloadNames: Set<String> = []
         // 女优名 -> 关联番号（下载成功后标记已校验；手动条目不标记）。
         var codesByLead: [String: [String]] = [:]
-        var apiCandidates: [(identity: String, code: String, lead: String)] = []
+        var apiCandidates: [(code: String, lead: String)] = []
         for entry in entries {
-            if let onlyCodes, !onlyCodes.contains(entry.code),
-               !onlyCodes.contains(entry.id) { continue }
+            if let onlyCodes, !onlyCodes.contains(entry.code) { continue }
             guard let metadata = entry.metadata,
                   !metadata.isFilenameFallback,
                   let lead = metadata.leadActress, !lead.isEmpty
@@ -3244,7 +2603,7 @@ final class LibraryStore: ObservableObject {
                     // 头像已齐：只补已校验标记，避免以后重复判定。
                     if !entry.manuallyMatched,
                        metadata.actressInfoVersion != 1 {
-                        queueUpdate(code: entry.id, lead: lead,
+                        queueUpdate(code: entry.code, lead: lead,
                                     markVersion: true)
                     }
                 } else {
@@ -3252,12 +2611,12 @@ final class LibraryStore: ObservableObject {
                         downloads.append((lead, avatarURL))
                     }
                     if !entry.manuallyMatched {
-                        codesByLead[lead, default: []].append(entry.id)
+                        codesByLead[lead, default: []].append(entry.code)
                     }
                 }
             } else if !entry.manuallyMatched,
                       metadata.actressInfoVersion != 1 {
-                apiCandidates.append((entry.id, entry.code, lead))
+                apiCandidates.append((entry.code, lead))
             }
         }
         guard !downloads.isEmpty || !apiCandidates.isEmpty
@@ -3278,15 +2637,14 @@ final class LibraryStore: ObservableObject {
         // JavDB 时静默跳过这一段，已有 URL 的补图照常进行。
         if !apiCandidates.isEmpty,
            await JavDBAPIClient.shared.isLoggedIn {
-            var codesByCandidateLead:
-                [String: [(identity: String, code: String)]] = [:]
+            var codesByCandidateLead: [String: [String]] = [:]
             for candidate in apiCandidates {
                 codesByCandidateLead[candidate.lead, default: []]
-                    .append((candidate.identity, candidate.code))
+                    .append(candidate.code)
             }
             var firstRequest = true
             var stopAPI = false
-            for (lead, candidates) in codesByCandidateLead {
+            for (lead, codes) in codesByCandidateLead {
                 if stopAPI { break }
                 if Task.isCancelled { break }
                 if !firstRequest {
@@ -3298,13 +2656,12 @@ final class LibraryStore: ObservableObject {
                 do {
                     // 只读头像字段，其余元数据全部丢弃、不覆盖。
                     let fresh = try await JavDBAPIClient.shared
-                        .scrape(code: candidates[0].code)
+                        .scrape(code: codes[0])
                     if fresh.leadActress == lead,
                        let avatarURL = fresh.leadActressAvatarURL,
                        !avatarURL.isEmpty {
-                        for candidate in candidates {
-                            queueUpdate(code: candidate.identity,
-                                        lead: lead,
+                        for code in codes {
+                            queueUpdate(code: code, lead: lead,
                                         avatarURL: avatarURL,
                                         markVersion: true)
                         }
@@ -3316,18 +2673,16 @@ final class LibraryStore: ObservableObject {
                     } else {
                         // 无头像或主演不一致：标记已校验，避免每次
                         // 手动刮削都重复发请求；原有数据不动。
-                        for candidate in candidates {
-                            queueUpdate(code: candidate.identity,
-                                        lead: lead,
+                        for code in codes {
+                            queueUpdate(code: code, lead: lead,
                                         markVersion: true)
                         }
                     }
                 } catch let error as JavDBAPIError {
                     switch error {
                     case .notFound, .mismatch:
-                        for candidate in candidates {
-                            queueUpdate(code: candidate.identity,
-                                        lead: lead,
+                        for code in codes {
+                            queueUpdate(code: code, lead: lead,
                                         markVersion: true)
                         }
                     case .loginRequired, .blocked, .network,
@@ -3367,8 +2722,7 @@ final class LibraryStore: ObservableObject {
             var changed = false
             for (code, update) in updates {
                 guard let index = updated.firstIndex(
-                    where: { $0.matchesIdentity(code) })
-                    ?? updated.firstIndex(where: { $0.code == code }),
+                    where: { $0.code == code }),
                       !updated[index].manuallyMatched,
                       var metadata = updated[index].metadata,
                       metadata.leadActress == update.lead
@@ -3424,61 +2778,39 @@ final class LibraryStore: ObservableObject {
     /// 严格匹配新番号，成功后标记手动匹配。失败不改动原条目。
     /// 返回最终番号（与已有条目同番号时合并，返回已有条目番号）。
     @discardableResult
-    func rematchEntry(code: String, newCode rawCode: String,
-                      mergePolicy: ManualMergePolicy = .merge) async throws -> String {
+    func rematchEntry(code: String, newCode rawCode: String) async throws -> String {
         try ensureNotBusyForManualMatch()
         let newCode = Self.formattedManualCode(rawCode)
         guard !newCode.isEmpty else { throw manualError("番号不能为空") }
-        guard entryIndex(identityOrCode: code) != nil else {
+        guard entries.contains(where: { $0.code == code }) else {
             throw manualError("条目不存在，请重新扫描")
         }
         isScraping = true
         progressText = "正在按 \(newCode) 重新刮削…"
         defer { isScraping = false }
-        // 单独保留同番号：封面下到本条目独立身份键，
-        // 本条目还没 entryID 时先生成一个落盘时写入。
-        let sourceEntry = entry(code: code)
-        let forcedEntryID = mergePolicy == .separate
-            && sourceEntry?.entryID == nil
-            ? "entry-\(UUID().uuidString)" : nil
-        let coverKey = mergePolicy == .separate
-            ? (forcedEntryID ?? sourceEntry?.id ?? newCode)
-            : newCode
-        let metadata = try await scrapeOne(
-            code: newCode, forceCoverDownload: true,
-            coverCacheKey: coverKey)
+        let metadata = try await scrapeOne(code: newCode, forceCoverDownload: true)
         let finalCode = finalizeManualMatch(
             sourceCode: code, unrecognizedFile: nil,
-            newCode: newCode, metadata: metadata, reuseOldCover: false,
-            mergePolicy: mergePolicy, forcedEntryID: forcedEntryID,
-            coverCacheKey: coverKey)
+            newCode: newCode, metadata: metadata, reuseOldCover: false)
         await syncLeadActressAvatars(onlyCodes: [finalCode])
-        progressText = "已手动匹配为 \(newCode)"
+        progressText = "已手动匹配为 \(finalCode)"
         return finalCode
     }
 
     /// 未识别文件手动填番号刮削：成功后成为手动匹配条目进影片库。
     @discardableResult
     func matchUnrecognizedFile(_ file: VideoFile,
-                               newCode rawCode: String,
-                               mergePolicy: ManualMergePolicy = .merge) async throws -> String {
+                               newCode rawCode: String) async throws -> String {
         try ensureNotBusyForManualMatch()
         let newCode = Self.formattedManualCode(rawCode)
         guard !newCode.isEmpty else { throw manualError("番号不能为空") }
         isScraping = true
         progressText = "正在按 \(newCode) 刮削…"
         defer { isScraping = false }
-        let forcedEntryID = mergePolicy == .separate
-            ? "entry-\(UUID().uuidString)" : nil
-        let coverKey = forcedEntryID ?? newCode
-        let metadata = try await scrapeOne(
-            code: newCode, forceCoverDownload: true,
-            coverCacheKey: coverKey)
+        let metadata = try await scrapeOne(code: newCode, forceCoverDownload: true)
         let finalCode = finalizeManualMatch(
             sourceCode: nil, unrecognizedFile: file,
-            newCode: newCode, metadata: metadata, reuseOldCover: false,
-            mergePolicy: mergePolicy, forcedEntryID: forcedEntryID,
-            coverCacheKey: coverKey)
+            newCode: newCode, metadata: metadata, reuseOldCover: false)
         await syncLeadActressAvatars(onlyCodes: [finalCode])
         progressText = "已手动匹配为 \(finalCode)"
         return finalCode
@@ -3489,31 +2821,21 @@ final class LibraryStore: ObservableObject {
     @discardableResult
     func saveManualEntry(code: String, newCode rawCode: String, title: String,
                          actresses: [String],
-                         coverURLString: String,
-                         mergePolicy: ManualMergePolicy = .merge) async throws -> String {
+                         coverURLString: String) async throws -> String {
         try ensureNotBusyForManualMatch()
-        guard let entry = entry(code: code) else {
+        guard let entry = entries.first(where: { $0.code == code }) else {
             throw manualError("条目不存在，请重新扫描")
         }
-        let forcedEntryID = mergePolicy == .separate
-            && entry.entryID == nil
-            ? "entry-\(UUID().uuidString)" : nil
-        let coverKey = mergePolicy == .separate
-            ? (forcedEntryID ?? entry.id)
-            : Self.formattedManualCode(rawCode)
         let metadata = try await buildManualMetadata(
             rawCode: rawCode, title: title, actresses: actresses,
-            coverURLString: coverURLString, existing: entry.metadata,
-            coverCacheKey: coverKey)
+            coverURLString: coverURLString, existing: entry.metadata)
         let finalCode = finalizeManualMatch(
             sourceCode: code, unrecognizedFile: nil,
             newCode: metadata.code, metadata: metadata,
             reuseOldCover: coverURLString.trimmingCharacters(
-                in: .whitespacesAndNewlines).isEmpty,
-            mergePolicy: mergePolicy, forcedEntryID: forcedEntryID,
-            coverCacheKey: coverKey)
+                in: .whitespacesAndNewlines).isEmpty)
         applyManualLeadFromEdit(code: finalCode, actresses: actresses)
-        progressText = "已保存手动匹配 \(metadata.code)"
+        progressText = "已保存手动匹配 \(finalCode)"
         return finalCode
     }
 
@@ -3524,7 +2846,8 @@ final class LibraryStore: ObservableObject {
         let lead = actresses.first?.trimmingCharacters(
             in: .whitespacesAndNewlines) ?? ""
         if lead.isEmpty {
-            if let index = entryIndex(identityOrCode: code) {
+            if let index = entries.firstIndex(
+                    where: { $0.code == code }) {
                 entries[index].manualLeadActress = nil
                 entries[index].manualLeadActressUpdatedAt = nil
                 entries[index].leadActressConfirmed = nil
@@ -3541,22 +2864,14 @@ final class LibraryStore: ObservableObject {
     @discardableResult
     func saveManualUnrecognizedFile(_ file: VideoFile, newCode rawCode: String,
                                     title: String, actresses: [String],
-                                    coverURLString: String,
-                                    mergePolicy: ManualMergePolicy = .merge) async throws -> String {
+                                    coverURLString: String) async throws -> String {
         try ensureNotBusyForManualMatch()
-        let forcedEntryID = mergePolicy == .separate
-            ? "entry-\(UUID().uuidString)" : nil
-        let coverKey = forcedEntryID
-            ?? Self.formattedManualCode(rawCode)
         let metadata = try await buildManualMetadata(
             rawCode: rawCode, title: title, actresses: actresses,
-            coverURLString: coverURLString, existing: nil,
-            coverCacheKey: coverKey)
+            coverURLString: coverURLString, existing: nil)
         let finalCode = finalizeManualMatch(
             sourceCode: nil, unrecognizedFile: file,
-            newCode: metadata.code, metadata: metadata, reuseOldCover: false,
-            mergePolicy: mergePolicy, forcedEntryID: forcedEntryID,
-            coverCacheKey: coverKey)
+            newCode: metadata.code, metadata: metadata, reuseOldCover: false)
         progressText = "已保存手动匹配 \(finalCode)"
         return finalCode
     }
@@ -3565,8 +2880,7 @@ final class LibraryStore: ObservableObject {
     /// 封面 URL 非空时先强制下载校验（按新番号缓存），失败抛错不保存。
     private func buildManualMetadata(rawCode: String, title: String,
                                      actresses: [String], coverURLString: String,
-                                     existing: MovieMetadata?,
-                                     coverCacheKey: String? = nil) async throws -> MovieMetadata {
+                                     existing: MovieMetadata?) async throws -> MovieMetadata {
         let newCode = Self.formattedManualCode(rawCode)
         guard !newCode.isEmpty else { throw manualError("番号不能为空") }
         let cover = coverURLString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3579,17 +2893,15 @@ final class LibraryStore: ObservableObject {
         metadata.title = trimmedTitle.isEmpty ? newCode : trimmedTitle
         metadata.actresses = actresses
         if !cover.isEmpty {
-            let coverKey = coverCacheKey ?? newCode
             guard CoverCache.normalizedURL(cover) != nil,
                   await CoverCache.shared.download(
-                      urlString: cover, code: coverKey, force: true) != nil else {
+                      urlString: cover, code: newCode, force: true) != nil else {
                 throw manualError("封面下载失败，请检查图片 URL 和 VPN 后重试")
             }
             metadata.coverURL = cover
             // 手动封面即发售封面，海报墙不再优先旧竖版图。
             metadata.thumbURL = nil
-            CoverCache.shared.remove(
-                code: CoverCache.thumbCacheKey(for: coverKey))
+            CoverCache.shared.remove(code: CoverCache.thumbCacheKey(for: newCode))
             metadata.coverReferer = nil
         }
         metadata.source = "手动匹配"
@@ -3604,13 +2916,10 @@ final class LibraryStore: ObservableObject {
                                      unrecognizedFile: VideoFile?,
                                      newCode: String,
                                      metadata: MovieMetadata,
-                                     reuseOldCover: Bool,
-                                     mergePolicy: ManualMergePolicy = .merge,
-                                     forcedEntryID: String? = nil,
-                                     coverCacheKey: String? = nil) -> String {
+                                     reuseOldCover: Bool) -> String {
         var metadata = metadata
         let sourceEntry = sourceCode.flatMap { code in
-            entry(code: code)
+            entries.first(where: { $0.code == code })
         }
         let files = sourceEntry?.files
             ?? unrecognizedFile.map { [$0] } ?? []
@@ -3634,18 +2943,15 @@ final class LibraryStore: ObservableObject {
             : .failed("手动匹配已保存，但缺少封面，未进入影片库。"
                       + "可在「修改匹配」里填写封面图片 URL。")
 
-        // 返回值是最终条目身份键（entryID 或番号），
-        // 详情页据此定位；展示番号用 metadata.code。
         let finalCode: String
-        if mergePolicy == .merge,
-           let existingIndex = entries.firstIndex(where: {
-            $0.id != sourceCode
+        if let existingIndex = entries.firstIndex(where: {
+            $0.code != sourceCode
                 && CodeExtractor.normalizeKey($0.code)
                     == CodeExtractor.normalizeKey(newCode)
         }) {
             // 与已有条目同番号：文件合并过去，元数据以本次手动结果为准。
-            finalCode = entries[existingIndex].id
-            metadata.code = entries[existingIndex].code
+            finalCode = entries[existingIndex].code
+            metadata.code = finalCode
             let existingIDs = Set(entries[existingIndex].files.map { $0.id })
             entries[existingIndex].files += files.filter {
                 !existingIDs.contains($0.id)
@@ -3653,7 +2959,6 @@ final class LibraryStore: ObservableObject {
             entries[existingIndex].metadata = metadata
             entries[existingIndex].state = state
             entries[existingIndex].isManuallyMatched = true
-            entries[existingIndex].isCheckExtracted = nil
             if let panCoverFileID {
                 entries[existingIndex].preferredPan115CoverFileID =
                     panCoverFileID
@@ -3679,25 +2984,18 @@ final class LibraryStore: ObservableObject {
                 entries[existingIndex].uncategorizedFolderID = nil
             }
             if let sourceCode {
-                entries.removeAll { $0.matchesIdentity(sourceCode) }
+                entries.removeAll { $0.code == sourceCode }
             }
         } else if let sourceCode,
-                  let index = entryIndex(identityOrCode: sourceCode) {
-            // 单独保留同番号：先写入独立 entryID，
-            // 列表/进度/封面缓存与同番号兄弟条目分开。
-            if let forcedEntryID, entries[index].entryID == nil {
-                entries[index].entryID = forcedEntryID
-            }
+                  let index = entries.firstIndex(where: { $0.code == sourceCode }) {
+            finalCode = newCode
             entries[index].code = newCode
-            finalCode = entries[index].id
             entries[index].metadata = metadata
             entries[index].state = state
             entries[index].isManuallyMatched = true
-            entries[index].isCheckExtracted = nil
         } else {
-            finalCode = forcedEntryID ?? newCode
+            finalCode = newCode
             entries.append(LibraryEntry(
-                entryID: forcedEntryID,
                 code: newCode, files: files, metadata: metadata,
                 state: state, isManuallyMatched: true))
         }
@@ -3707,46 +3005,38 @@ final class LibraryStore: ObservableObject {
         entries.sort { $0.code < $1.code }
 
         // 封面缓存迁移：刮削/手动下载的封面按 newCode 缓存，
-        // 复制到最终条目身份键；沿用原封面时从来源身份复制。
-        let downloadedCoverKey = coverCacheKey ?? newCode
-        if downloadedCoverKey != finalCode {
-            CoverCache.shared.copy(from: downloadedCoverKey,
-                                    to: finalCode)
-            CoverCache.shared.copy(
-                from: CoverCache.thumbCacheKey(
-                    for: downloadedCoverKey),
-                to: CoverCache.thumbCacheKey(for: finalCode))
-        }
-        if reuseOldCover, let sourceCode, sourceCode != finalCode,
+        // 合并到已有条目时迁到 finalCode；沿用原封面时从旧番号迁。
+        if newCode != finalCode,
+           CoverCache.shared.cachedData(for: newCode) != nil {
+            CoverCache.shared.move(from: newCode, to: finalCode, replace: true)
+            CoverCache.shared.move(
+                from: CoverCache.thumbCacheKey(for: newCode),
+                to: CoverCache.thumbCacheKey(for: finalCode), replace: true)
+        } else if reuseOldCover, let sourceCode, sourceCode != finalCode,
                   CoverCache.shared.cachedData(for: finalCode) == nil {
-            CoverCache.shared.copy(from: sourceCode, to: finalCode)
-            CoverCache.shared.copy(
+            CoverCache.shared.move(from: sourceCode, to: finalCode)
+            CoverCache.shared.move(
                 from: CoverCache.thumbCacheKey(for: sourceCode),
                 to: CoverCache.thumbCacheKey(for: finalCode))
         }
         if let sourceCode, sourceCode != finalCode {
-            // 115/视频帧主封面缓存跟随条目迁移到最终身份。
-            CoverCache.shared.copy(
+            // 115/视频帧主封面缓存跟随番号迁移，再清理旧番号缓存。
+            CoverCache.shared.move(
                 from: CoverCache.pan115CacheKey(for: sourceCode),
-                to: CoverCache.pan115CacheKey(for: finalCode))
-            CoverCache.shared.copy(
+                to: CoverCache.pan115CacheKey(for: finalCode),
+                replace: true)
+            CoverCache.shared.move(
                 from: CoverCache.frameCacheKey(for: sourceCode),
-                to: CoverCache.frameCacheKey(for: finalCode))
-            // 来源身份已无条目使用时才清理旧缓存，避免误删
-            // 同番号兄弟条目共用的真番号缓存。
-            let sourceStillUsed = entries.contains {
-                $0.id == sourceCode || $0.code == sourceCode
-            }
-            if !sourceStillUsed {
-                CoverCache.shared.remove(code: sourceCode)
-                CoverCache.shared.remove(
-                    code: CoverCache.thumbCacheKey(for: sourceCode))
-                CoverCache.shared.remove(
-                    code: CoverCache.pan115CacheKey(for: sourceCode))
-                CoverCache.shared.remove(
-                    code: CoverCache.frameCacheKey(for: sourceCode))
-            }
-            // 播放进度跟随条目迁移到最终身份，已有不覆盖。
+                to: CoverCache.frameCacheKey(for: finalCode),
+                replace: true)
+            CoverCache.shared.remove(code: sourceCode)
+            CoverCache.shared.remove(
+                code: CoverCache.thumbCacheKey(for: sourceCode))
+            CoverCache.shared.remove(
+                code: CoverCache.pan115CacheKey(for: sourceCode))
+            CoverCache.shared.remove(
+                code: CoverCache.frameCacheKey(for: sourceCode))
+            // 播放进度跟随番号迁移，已有进度不覆盖。
             if let progress = playbackProgressByCode.removeValue(forKey: sourceCode),
                playbackProgressByCode[finalCode] == nil {
                 var moved = progress
@@ -3799,8 +3089,7 @@ final class LibraryStore: ObservableObject {
             playbackProgress: playbackProgressByCode,
             importedFolders: importedFolders,
             uncategorizedFolders: uncategorizedFolders,
-            unmatchedSubtitles: unmatchedSubtitles,
-            actressProfiles: actressProfiles
+            unmatchedSubtitles: unmatchedSubtitles
         )
         drainPendingCacheSave()
     }
@@ -3857,7 +3146,6 @@ final class LibraryStore: ObservableObject {
         importedFolders = cache.importedFolders ?? []
         uncategorizedFolders = cache.uncategorizedFolders ?? []
         unmatchedSubtitles = cache.unmatchedSubtitles ?? []
-        actressProfiles = cache.actressProfiles ?? [:]
         migrateFailedToFilenameFallback()
     }
 
@@ -3881,7 +3169,6 @@ final class LibraryStore: ObservableObject {
         importedFolders = []
         uncategorizedFolders = []
         unmatchedSubtitles = []
-        actressProfiles = [:]
         importSelection = [:]
         // 丢弃待写快照，删除排在存盘队列尾部执行，保证在途
         // 写入不会在清空后把旧缓存写回来。
@@ -3893,7 +3180,6 @@ final class LibraryStore: ObservableObject {
             try? FileManager.default.removeItem(at: backupURL)
         }
         CoverCache.shared.clear()
-        CoverCache.shared.clearCustomAvatars()
         CoverImageLoader.clearMemoryCache()
     }
 
@@ -4027,94 +3313,10 @@ final class CoverCache {
     /// 只查文件是否存在（不读内容）：主线程批量判定时用，
     /// 避免 cachedData 把每张封面整文件读进内存。
     func hasCachedFile(for code: String) -> Bool {
-        if code.hasPrefix("custom-avatar-") {
-            return FileManager.default.fileExists(
-                atPath: customAvatarFileURL(for: code).path)
-        }
-        return FileManager.default.fileExists(atPath: fileURL(for: code).path)
-    }
-
-    /// 本地封面缓存是否可用：文件存在且文件头是有效图片
-    /// （含旧 XOR 包装）。批量补封面资格判定用，只读头。
-    func hasUsableCachedFile(for code: String) -> Bool {
-        let url = code.hasPrefix("custom-avatar-")
-            ? customAvatarFileURL(for: code) : fileURL(for: code)
-        guard let handle = try? FileHandle(forReadingFrom: url)
-        else { return false }
-        defer { try? handle.close() }
-        guard let head = (try? handle.read(upToCount: 16)) ?? nil,
-              !head.isEmpty else { return false }
-        return Self.isImageData(head)
-            || Self.decodeImagePayload(head) != nil
-    }
-
-    // MARK: 自定义演员头像（独立目录，清封面缓存不误删）
-
-    private var customAvatarDirectory: URL {
-        let dir = LibraryStore.persistentDirectory
-            .appendingPathComponent("CustomAvatars",
-                                    isDirectory: true)
-        try? FileManager.default.createDirectory(
-            at: dir, withIntermediateDirectories: true)
-        return dir
-    }
-
-    func customAvatarFileURL(for key: String) -> URL {
-        let safe = key.replacingOccurrences(of: "/", with: "_")
-        return customAvatarDirectory
-            .appendingPathComponent("\(safe).jpg")
-    }
-
-    @discardableResult
-    func storeCustomAvatar(data: Data, key: String) -> Bool {
-        guard let decoded = Self.decodeImagePayload(data)
-        else { return false }
-        do {
-            try decoded.write(
-                to: customAvatarFileURL(for: key),
-                options: .atomic)
-            return true
-        } catch {
-            return false
-        }
-    }
-
-    @discardableResult
-    func restoreCustomAvatarFile(from source: URL,
-                                 key: String) -> Bool {
-        guard let data = try? Data(contentsOf: source),
-              !data.isEmpty else { return false }
-        return storeCustomAvatar(data: data, key: key)
-    }
-
-    func removeCustomAvatar(key: String) {
-        try? FileManager.default.removeItem(
-            at: customAvatarFileURL(for: key))
-    }
-
-    func clearCustomAvatars() {
-        try? FileManager.default.removeItem(
-            at: customAvatarDirectory)
-    }
-
-    /// 复制一份封面缓存到另一键（真番号键 -> 身份键）。
-    func copy(from sourceCode: String, to targetCode: String) {
-        guard sourceCode != targetCode else { return }
-        let fm = FileManager.default
-        let source = fileURL(for: sourceCode)
-        let target = fileURL(for: targetCode)
-        guard fm.fileExists(atPath: source.path) else { return }
-        try? fm.removeItem(at: target)
-        try? fm.copyItem(at: source, to: target)
+        FileManager.default.fileExists(atPath: fileURL(for: code).path)
     }
 
     func cachedData(for code: String) -> Data? {
-        if code.hasPrefix("custom-avatar-") {
-            guard let raw = try? Data(
-                contentsOf: customAvatarFileURL(for: code))
-            else { return nil }
-            return Self.decodeImagePayload(raw)
-        }
         guard let raw = try? Data(contentsOf: fileURL(for: code)) else { return nil }
         // 旧版本把 JavDB CDN 的 XOR 包装字节原样落盘，UIImage 解不出，
         // 且缓存命中后永不重下，封面永远是占位图。这里校验并自愈：

@@ -45,30 +45,15 @@ struct JavDBLoginView: View {
                 }
                 Section("JavDB 账号") {
                     TextField("用户名 / 邮箱", text: $username)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                        .frame(minHeight: 48)
-                        .liquidGlass(in: RoundedRectangle(
-                            cornerRadius: 14, style: .continuous))
                         .textContentType(.username)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     SecureField("密码", text: $password)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                        .frame(minHeight: 48)
-                        .liquidGlass(in: RoundedRectangle(
-                            cornerRadius: 14, style: .continuous))
                         .textContentType(.password)
                 }
                 Section("验证码") {
                     HStack(spacing: 12) {
                         TextField("输入验证码", text: $captchaText)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
-                            .frame(minHeight: 48)
-                            .liquidGlass(in: RoundedRectangle(
-                                cornerRadius: 14, style: .continuous))
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.characters)
                         Button {
@@ -89,7 +74,7 @@ struct JavDBLoginView: View {
                                     .frame(width: 110, height: 44)
                             }
                         }
-                        .buttonStyle(PressScaleButtonStyle())
+                        .buttonStyle(.plain)
                         .disabled(isLoadingCaptcha || isLoggingIn)
                     }
                     Text("点验证码图片可刷新。验证码只能用一次，登录失败后会自动换一张。")
@@ -112,15 +97,11 @@ struct JavDBLoginView: View {
                             if isLoggingIn {
                                 ProgressView()
                             } else {
-                                Text("登录")
+                                Text("登录").bold()
                             }
                             Spacer()
                         }
-                        .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(GlassCapsuleButtonStyle(
-                        kind: .primary, compact: false))
-                    .listRowBackground(Color.clear)
                     .disabled(isLoggingIn || isLoadingCaptcha
                               || username.trimmingCharacters(in: .whitespaces).isEmpty
                               || password.isEmpty
@@ -137,17 +118,12 @@ struct JavDBLoginView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    GlassCircleButton(systemImage: "xmark",
-                                      size: 44, badgeCount: 0) {
-                        dismiss()
-                    }
-                    .accessibilityLabel("取消")
+                    Button("取消") { dismiss() }
                 }
             }
             .task { await loadCaptcha() }
         }
         .immersiveStatusBar()
-        .liquidGlassTopEdge()
     }
 
     private func loadCaptcha() async {
