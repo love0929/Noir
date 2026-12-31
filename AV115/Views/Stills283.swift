@@ -1236,18 +1236,10 @@ enum StillLocalStore {
                             data: cached as Data,
                             code: "\(code)-still-\(i + 1)"))
                     }
-                    var request = URLRequest(
-                        url: URL(string: url) ?? URL(fileURLWithPath: "/"))
-                    request.timeoutInterval = 20
-                    request.setValue(StillHTTP.userAgent,
-                                     forHTTPHeaderField: "User-Agent")
-                    request.setValue(referer(for: url),
-                                     forHTTPHeaderField: "Referer")
-                    guard let (data, response) = try? await URLSession
-                            .shared.data(for: request),
-                          let http = response as? HTTPURLResponse,
-                          http.statusCode == 200,
-                          !data.isEmpty,
+                    // 与预览共用同一下载函数：请求头、
+                    // Referer、超时完全一致。
+                    guard case .success(let data) =
+                            await StillImageLoader.fetchData(url),
                           CoverCache.shared.store(
                             data: data,
                             code: "\(code)-still-\(i + 1)")
@@ -1260,15 +1252,6 @@ enum StillLocalStore {
             return collected.sorted { $0.0 < $1.0 }
         }
         return flags.filter { $0.1 }.map { ref(code: code, index: $0.0) }
-    }
-    private static func referer(for url: String) -> String {
-        if url.contains("dmm.co.jp") { return "https://www.dmm.co.jp/" }
-        if url.contains("mgstage.com") { return "https://www.mgstage.com/" }
-        if url.contains("javdb") || url.contains("jdbstatic") {
-            return "https://javdb.com/"
-        }
-        if url.contains("javbus") { return "https://www.javbus.com/" }
-        return "https://www.google.com/"
     }
 }
 
@@ -1339,6 +1322,101 @@ enum StillImageLoader {
         return image
     }
 
+    /// 剧照下载失败原因：预览格子直接显示，
+    /// 不再只有“加载失败”四个字。
+    enum FetchError: Error {
+        case badURL
+        case http(Int)
+        case timeout
+        case network
+        case empty
+        case decode
+        var label: String {
+            switch self {
+            case .badURL: return "链接无效"
+            case .http(let code): return "被拒绝 \(code)"
+            case .timeout: return "超时"
+            case .network: return "网络断开"
+            case .empty: return "空数据"
+            case .decode: return "解码失败"
+            }
+        }
+    }
+
+    /// 来源标记：每张图都带。JavDB 相关图床
+    /// （含规范化域名 jdforrepam.com）一律 javdb.com，
+    /// 此前预览漏带被图床 2 秒拒绝，保存带了能下。
+    static func referer(for url: String) -> String {
+        if url.contains("dmm.co.jp") {
+            return "https://www.dmm.co.jp/"
+        }
+        if url.contains("mgstage.com") {
+            return "https://www.mgstage.com/"
+        }
+        if url.contains("javdb") || url.contains("jdbstatic")
+            || url.contains("jdforrepam") {
+            return "https://javdb.com/"
+        }
+        if url.contains("javbus") {
+            return "https://www.javbus.com/"
+        }
+        return "https://www.google.com/"
+    }
+
+    /// 预览与保存共用的唯一下载函数：请求头一致、
+    /// Referer 永远带、超时 30 秒。保存能下的图，
+    /// 预览走同一条路就能显示。
+    static func fetchData(
+        _ urlString: String
+    ) async -> Result<Data, FetchError> {
+        guard let url = URL(string: urlString) else {
+            return .failure(.badURL)
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        request.setValue(StillHTTP.userAgent,
+                         forHTTPHeaderField: "User-Agent")
+        request.setValue(referer(for: urlString),
+                         forHTTPHeaderField: "Referer")
+        do {
+            let (data, response) = try await URLSession.shared
+                .data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                return .failure(.network)
+            }
+            guard http.statusCode == 200 else {
+                return .failure(.http(http.statusCode))
+            }
+            guard !data.isEmpty else { return .failure(.empty) }
+            return .success(data)
+        } catch let error as URLError
+            where error.code == .timedOut {
+            return .failure(.timeout)
+        } catch {
+            return .failure(.network)
+        }
+    }
+
+    /// 降采样解码；失败用 UIImage(data:) 兜底，
+    /// 数据在手里就尽量显示出来。
+    private static func decode(_ data: Data,
+                               maxPixel: CGFloat) -> UIImage? {
+        if let source = CGImageSourceCreateWithData(
+            data as CFData, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(
+                source, 0, options as CFDictionary) {
+                return UIImage(cgImage: cg)
+            }
+        }
+        return UIImage(data: data)
+    }
+
     /// gated=true 时过并发闸门（JavDB 预览原图）；
     /// retries 为失败后自动重试次数。
     static func load(_ urlString: String,
@@ -1346,23 +1424,38 @@ enum StillImageLoader {
                      cacheData: Bool = true,
                      gated: Bool = false,
                      retries: Int = 0) async -> UIImage? {
+        await loadWithReason(urlString, maxPixel: maxPixel,
+                             cacheData: cacheData,
+                             gated: gated,
+                             retries: retries).image
+    }
+
+    /// 带失败原因的加载：预览格子显示真实原因
+    /// （被拒绝/超时/网络断开/解码失败）。
+    static func loadWithReason(
+        _ urlString: String,
+        maxPixel: CGFloat,
+        cacheData: Bool = true,
+        gated: Bool = false,
+        retries: Int = 0
+    ) async -> (image: UIImage?, reason: String?) {
         var attempt = 0
         while true {
-            let image: UIImage?
+            let result: (image: UIImage?, reason: String?)
             if gated {
                 await StillLoadGate.shared.acquire()
-                image = await loadOnce(urlString,
-                                       maxPixel: maxPixel,
-                                       cacheData: cacheData)
+                result = await loadOnce(urlString,
+                                        maxPixel: maxPixel,
+                                        cacheData: cacheData)
                 await StillLoadGate.shared.release()
             } else {
-                image = await loadOnce(urlString,
-                                       maxPixel: maxPixel,
-                                       cacheData: cacheData)
+                result = await loadOnce(urlString,
+                                        maxPixel: maxPixel,
+                                        cacheData: cacheData)
             }
-            if image != nil || attempt >= retries
+            if result.image != nil || attempt >= retries
                 || Task.isCancelled {
-                return image
+                return result
             }
             attempt += 1
             try? await Task.sleep(
@@ -1370,58 +1463,47 @@ enum StillImageLoader {
         }
     }
 
-    private static func loadOnce(_ urlString: String,
-                     maxPixel: CGFloat,
-                     cacheData: Bool = true) async -> UIImage? {
+    private static func loadOnce(
+        _ urlString: String,
+        maxPixel: CGFloat,
+        cacheData: Bool = true
+    ) async -> (image: UIImage?, reason: String?) {
         let key = "\(urlString)|\(Int(maxPixel))" as NSString
-        if let hit = cache.object(forKey: key) { return hit }
+        if let hit = cache.object(forKey: key) {
+            return (hit, nil)
+        }
         // 本地剧照引用：直接读文件，不走网络。
         if let localKey = StillLocalStore.key(fromRef: urlString) {
             guard let data = CoverCache.shared.cachedData(
                     for: localKey),
-                  let source = CGImageSourceCreateWithData(
-                    data as CFData, nil)
-            else { return nil }
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-                kCGImageSourceShouldCacheImmediately: true,
-            ]
-            guard let cg = CGImageSourceCreateThumbnailAtIndex(
-                source, 0, options as CFDictionary)
-            else { return nil }
-            let image = UIImage(cgImage: cg)
+                  let image = decode(data, maxPixel: maxPixel)
+            else { return (nil, FetchError.decode.label) }
             cache.setObject(image, forKey: key,
                             cost: Int(image.size.width
                                       * image.size.height * 4))
-            return image
+            return (image, nil)
         }
-        guard let url = URL(string: urlString) else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 12
-        request.setValue(StillHTTP.userAgent,
-                         forHTTPHeaderField: "User-Agent")
-        // JavDB 图床没 Referer 会 403，预览全转圈；
-        // 带上来源站 Referer 再请求。
-        if urlString.contains("javdb")
-            || urlString.contains("jdbstatic") {
-            request.setValue("https://javdb.com/",
-                             forHTTPHeaderField: "Referer")
-        } else if urlString.contains("dmm.co.jp") {
-            request.setValue("https://www.dmm.co.jp/",
-                             forHTTPHeaderField: "Referer")
-        } else if urlString.contains("mgstage.com") {
-            request.setValue("https://www.mgstage.com/",
-                             forHTTPHeaderField: "Referer")
+        // 先查原图数据缓存：下过的图直接显示，
+        // 不重复请求（此前只写不读）。
+        if let cached = dataCache.object(
+            forKey: urlString as NSString) {
+            let data = cached as Data
+            if let image = decode(data, maxPixel: maxPixel) {
+                cache.setObject(image, forKey: key,
+                                cost: Int(image.size.width
+                                          * image.size.height * 4))
+                return (image, nil)
+            }
+            return (nil, FetchError.decode.label)
         }
-        guard let (data, response) = try? await URLSession.shared
-            .data(for: request),
-              let http = response as? HTTPURLResponse,
-              http.statusCode == 200,
-              let source = CGImageSourceCreateWithData(
-                data as CFData, nil)
-        else { return nil }
+        // 与保存共用同一下载函数。
+        let data: Data
+        switch await fetchData(urlString) {
+        case .success(let fetched):
+            data = fetched
+        case .failure(let error):
+            return (nil, error.label)
+        }
         // 预览小图数据不进原图缓存，防止保存时把
         // 小图当原图存；只有原图加载才缓存复用。
         if cacheData {
@@ -1429,20 +1511,12 @@ enum StillImageLoader {
                                 forKey: urlString as NSString,
                                 cost: data.count)
         }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-            kCGImageSourceShouldCacheImmediately: true,
-        ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(
-            source, 0, options as CFDictionary)
-        else { return nil }
-        let image = UIImage(cgImage: cg)
+        guard let image = decode(data, maxPixel: maxPixel)
+        else { return (nil, FetchError.decode.label) }
         cache.setObject(image, forKey: key,
                         cost: Int(image.size.width
                                   * image.size.height * 4))
-        return image
+        return (image, nil)
     }
 }
 
@@ -1459,6 +1533,7 @@ struct StillImageView: View {
     var tapRetry: Bool = false
     @State private var image: UIImage?
     @State private var failed = false
+    @State private var failReason: String?
     @State private var attempt = 0
 
     var body: some View {
@@ -1470,7 +1545,7 @@ struct StillImageView: View {
             } else if failed, showFailure {
                 ZStack {
                     Color.secondary.opacity(0.15)
-                    Text("加载失败")
+                    Text(failReason ?? "加载失败")
                         .font(.system(size: 13))
                         .foregroundStyle(.orange)
                 }
@@ -1489,11 +1564,16 @@ struct StillImageView: View {
         }
         .task(id: "\(urlString)|\(attempt)") {
             failed = false
-            image = await StillImageLoader.load(
+            failReason = nil
+            let result = await StillImageLoader.loadWithReason(
                 urlString, maxPixel: maxPixel,
                 cacheData: cacheData,
                 gated: gated, retries: retries)
-            if image == nil { failed = true }
+            image = result.image
+            if image == nil {
+                failed = true
+                failReason = result.reason
+            }
         }
     }
 }
