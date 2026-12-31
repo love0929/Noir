@@ -1134,7 +1134,7 @@ final class LibraryStore: ObservableObject {
     /// 没刮到清单打开时预览由清单呈现，根视图让位。
     @Published var javDBPreviewHostInMissedList = false
     var javDBPreviewContinuation:
-        CheckedContinuation<Bool, Never>?
+        CheckedContinuation<JavDBPreviewDecision, Never>?
     /// 手动刮削时顺带同步女优大头照进行中，女优页据此提示。
     @Published var isRefreshingActressInfo = false
     @Published var progressText: String = ""

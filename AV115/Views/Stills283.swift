@@ -22,7 +22,16 @@ struct JavDBStillPreview: Identifiable {
     let entryID: String
     let code: String
     let urls: [String]
+    /// 批量手动时预览页多一个「停止批量」按钮。
+    var isBatch: Bool = false
     var id: String { entryID }
+}
+
+enum JavDBPreviewDecision {
+    case save
+    case drop
+    /// 当前这部不保存，后面不刮，已保存的不受影响。
+    case stopBatch
 }
 
 // MARK: - HTTP（短超时、不跟重定向验真图）
@@ -893,6 +902,7 @@ extension LibraryStore {
         Task { @MainActor in
             var missed: [StillMiss] = []
             var ok = 0
+            var stopped = false
             for (offset, id) in ids.enumerated() {
                 if !isScraping { break }
                 guard let entry = entry(code: id) else { continue }
@@ -907,11 +917,16 @@ extension LibraryStore {
                             .joined(separator: "；")))
                     continue
                 }
-                let save = await awaitJavDBStillPreview(
+                let decision = await awaitJavDBStillPreview(
                     JavDBStillPreview(entryID: id,
                                       code: entry.code,
-                                      urls: result.stills))
-                guard save else { continue }
+                                      urls: result.stills,
+                                      isBatch: ids.count > 1))
+                if decision == .stopBatch {
+                    stopped = true
+                    break
+                }
+                guard decision == .save else { continue }
                 progressText = "正在保存剧照 \(entry.code)"
                 let refs = await StillLocalStore.store(
                     urls: result.stills, code: entry.code)
@@ -929,7 +944,9 @@ extension LibraryStore {
             }
             saveCache()
             isScraping = false
-            progressText = "JavDB手动刮剧照完成：保存 \(ok) 部"
+            progressText = (stopped
+                ? "已停止批量：保存 \(ok) 部"
+                : "JavDB手动刮剧照完成：保存 \(ok) 部")
                 + (missed.isEmpty ? ""
                    : "，没刮到 \(missed.count) 部")
             completion(missed)
@@ -938,7 +955,7 @@ extension LibraryStore {
 
     private func awaitJavDBStillPreview(
         _ preview: JavDBStillPreview
-    ) async -> Bool {
+    ) async -> JavDBPreviewDecision {
         await withCheckedContinuation { continuation in
             javDBPreviewContinuation = continuation
             javDBStillPreview = preview
@@ -946,8 +963,14 @@ extension LibraryStore {
     }
 
     func resolveJavDBStillPreview(save: Bool) {
+        resolveJavDBStillPreview(decision: save ? .save : .drop)
+    }
+
+    func resolveJavDBStillPreview(
+        decision: JavDBPreviewDecision
+    ) {
         javDBStillPreview = nil
-        javDBPreviewContinuation?.resume(returning: save)
+        javDBPreviewContinuation?.resume(returning: decision)
         javDBPreviewContinuation = nil
     }
 
@@ -1154,6 +1177,13 @@ enum StillLocalStore {
             for (i, url) in urls.enumerated() {
                 group.addTask {
                     if key(fromRef: url) != nil { return (i, true) }
+                    // 预览已下载的数据直接存，不重复请求。
+                    if let cached = StillImageLoader.dataCache
+                        .object(forKey: url as NSString) {
+                        return (i, CoverCache.shared.store(
+                            data: cached as Data,
+                            code: "\(code)-still-\(i + 1)"))
+                    }
                     var request = URLRequest(
                         url: URL(string: url) ?? URL(fileURLWithPath: "/"))
                     request.timeoutInterval = 20
@@ -1189,6 +1219,15 @@ enum StillLocalStore {
 }
 
 enum StillImageLoader {
+    /// 预览时下载的原图数据缓存：保存剧照直接复用，
+    /// 不重复请求 JavDB，减少封控风险。
+    static let dataCache: NSCache<NSString, NSData> = {
+        let c = NSCache<NSString, NSData>()
+        c.totalCostLimit = 64 * 1024 * 1024
+        c.countLimit = 60
+        return c
+    }()
+
     private static let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.totalCostLimit = 96 * 1024 * 1024
@@ -1261,6 +1300,9 @@ enum StillImageLoader {
               let source = CGImageSourceCreateWithData(
                 data as CFData, nil)
         else { return nil }
+        dataCache.setObject(data as NSData,
+                            forKey: urlString as NSString,
+                            cost: data.count)
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -1862,6 +1904,17 @@ struct JavDBStillPreviewView: View {
                                 }
                         }
                     }
+                }
+                if preview.isBatch {
+                    Button(role: .destructive) {
+                        store.resolveJavDBStillPreview(
+                            decision: .stopBatch)
+                    } label: {
+                        Text("停止批量")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered)
                 }
                 HStack(spacing: 12) {
                     Button {
