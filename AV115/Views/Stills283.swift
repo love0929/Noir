@@ -1168,7 +1168,7 @@ struct StillPagerView: View {
         GeometryReader { geo in
             ZStack {
                 Color.black
-                    .opacity(1 - min(abs(dragY) / 500, 0.6))
+                    .opacity(1.0 - Double(min(abs(dragY) / 500.0, 0.6)))
                     .ignoresSafeArea()
                 HStack(spacing: 0) {
                     ForEach(Array(stills.enumerated()),
