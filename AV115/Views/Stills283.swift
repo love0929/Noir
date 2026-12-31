@@ -1265,7 +1265,7 @@ struct TrailerStillsSection: View {
         .task { store.migrateStillsToLocal(entryID: entry.id) }
         .fullScreenCover(item: Binding(
             get: { pagerIndex.map { StillPagerItem(index: $0) } },
-            set: { pagerIndex = $0?.index ), nil) }) { item in
+            set: { pagerIndex = $0?.index })) { item in
             StillPagerView(stills: stills, startIndex: item.index)
         }
         .sheet(isPresented: $showAll) {
