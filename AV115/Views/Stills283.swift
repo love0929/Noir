@@ -67,6 +67,10 @@ enum StillHTTP {
         // 放宽验图：HEAD 被拒/类型写得怪都不误杀，
         // 一律 GET 首段再判；只拒占位图与 HTML。
         if http.statusCode == 200 {
+            // DMM 占位图有时 200 返回 90x122 小图（约 2.7KB），
+            // 太小的绝不是剧照，拒掉防瞎加。
+            if http.expectedContentLength > 0,
+               http.expectedContentLength < 8000 { return false }
             let type = http.value(
                 forHTTPHeaderField: "Content-Type") ?? ""
             if type.contains("image") { return true }
@@ -92,10 +96,22 @@ enum StillHTTP {
         if let referer {
             request.setValue(referer, forHTTPHeaderField: "Referer")
         }
-        guard let (_, response) = try? await noRedirectSession
+        guard let (data, response) = try? await noRedirectSession
             .data(for: request),
               let http = response as? HTTPURLResponse
         else { return false }
+        // 占位小图拒绝：206 看 Content-Range 总长，
+        // 200 看实际字节数，<8KB 不是剧照。
+        if http.statusCode == 206,
+           let range = http.value(
+               forHTTPHeaderField: "Content-Range"),
+           let total = range.split(separator: "/").last
+               .flatMap({ Int64($0) }), total < 8000 {
+            return false
+        }
+        if http.statusCode == 200, data.count < 8000 {
+            return false
+        }
         let type = (http.value(forHTTPHeaderField: "Content-Type")
             ?? "").lowercased()
         if (300..<400).contains(http.statusCode) {
@@ -226,74 +242,69 @@ enum StillScraper {
     static func scrape(code: String) async -> Result {
         let k = kind(code)
         typealias Job = (name: String,
-                         run: () async -> [String]?)
+                         run: () async -> (stills: [String]?,
+                                            reason: String?))
         var jobs: [Job] = []
         switch k {
         case .censored:
             jobs = [
-                ("DMM", { await dmmStills(code: code) }),
-                ("MGStage", { await mgstageDirectStills(code: code) }),
-                ("片商官网", { await officialStills(code: code) }),
-                ("r18.dev", { await r18Stills(code: code) }),
-                ("AVBase", { await pageStills(
+                ("DMM", { (await dmmStills(code: code), nil) }),
+                ("MGStage", { (await mgstageDirectStills(code: code), nil) }),
+                ("片商官网", { (await officialStills(code: code), nil) }),
+                ("r18.dev", { (await r18Stills(code: code), nil) }),
+                ("AVBase", { (await pageStills(
                     url: "https://www.avbase.net/works/\(code)",
-                    base: "https://www.avbase.net", code: code) }),
-                ("JavBus", { await pageStills(
-                    url: "https://www.javbus.com/\(code)",
-                    base: "https://www.javbus.com", code: code,
-                    cookie: "existmag=all") }),
-                ("MGStage页", { await mgstagePageStills(code: code) }),
+                    base: "https://www.avbase.net", code: code), nil) }),
+                ("JavBus", { await javBusStills(code: code) }),
+                ("MGStage页", { (await mgstagePageStills(code: code), nil) }),
             ]
         case .amateur:
             jobs = [
-                ("MGStage", { await mgstageDirectStills(code: code) }),
-                ("MGStage页", { await mgstagePageStills(code: code) }),
-                ("素人维基", { await amateurWikiStills(code: code) }),
-                ("av_neme", { await avNemeStills(code: code) }),
-                ("AVBase", { await pageStills(
+                ("MGStage", { (await mgstageDirectStills(code: code), nil) }),
+                ("MGStage页", { (await mgstagePageStills(code: code), nil) }),
+                ("素人维基", { (await amateurWikiStills(code: code), nil) }),
+                ("av_neme", { (await avNemeStills(code: code), nil) }),
+                ("AVBase", { (await pageStills(
                     url: "https://www.avbase.net/works/\(code)",
-                    base: "https://www.avbase.net", code: code) }),
-                ("JavBus", { await pageStills(
-                    url: "https://www.javbus.com/\(code)",
-                    base: "https://www.javbus.com", code: code,
-                    cookie: "existmag=all") }),
-                ("DMM", { await dmmStills(code: code) }),
-                ("r18.dev", { await r18Stills(code: code) }),
+                    base: "https://www.avbase.net", code: code), nil) }),
+                ("JavBus", { await javBusStills(code: code) }),
+                ("DMM", { (await dmmStills(code: code), nil) }),
+                ("r18.dev", { (await r18Stills(code: code), nil) }),
             ]
         case .uncensored:
             jobs = [
-                ("1pondo", { await onePondoStills(code: code) }),
-                ("AVBase", { await pageStills(
+                ("1pondo", { (await onePondoStills(code: code), nil) }),
+                ("AVBase", { (await pageStills(
                     url: "https://www.avbase.net/works/\(code)",
-                    base: "https://www.avbase.net", code: code) }),
-                ("JavBus", { await pageStills(
-                    url: "https://www.javbus.com/\(code)",
-                    base: "https://www.javbus.com", code: code,
-                    cookie: "existmag=all") }),
+                    base: "https://www.avbase.net", code: code), nil) }),
+                ("JavBus", { await javBusStills(code: code) }),
             ]
         case .fc2:
             jobs = [
-                ("FC2站", { await fc2Stills(code: code) }),
+                ("FC2站", { (await fc2Stills(code: code), nil) }),
             ]
         }
         async let trailerTask = trailer(code: code, kind: k)
         let hits = await withTaskGroup(
-            of: (Int, String, [String]?).self
+            of: (Int, String, [String]?, String?).self
         ) { group in
             for (i, job) in jobs.enumerated() {
-                group.addTask { (i, job.name, await job.run()) }
+                group.addTask {
+                    let r = await job.run()
+                    return (i, job.name, r.stills, r.reason)
+                }
             }
-            var collected: [(Int, String, [String]?)] = []
+            var collected: [(Int, String, [String]?, String?)] = []
             for await item in group { collected.append(item) }
             return collected.sorted { $0.0 < $1.0 }
         }
         var result = Result()
-        for (_, name, stills) in hits {
+        for (_, name, stills, reason) in hits {
             if let stills, !stills.isEmpty, result.stills.isEmpty {
                 result.stills = stills
                 result.source = name
             } else if result.stills.isEmpty {
-                result.reasons.append("\(name)没刮到")
+                result.reasons.append(reason ?? "\(name)没刮到")
             }
         }
         result.trailer = await trailerTask
@@ -306,6 +317,30 @@ enum StillScraper {
     /// 手动 JavDB：只抓详情页剧照区，番号核对页面，
     /// 刮不到把原因原样报出来。
     static func manualJavDB(code: String) async -> Result {
+        // 先走 App API（与元数据刮削同一条已通的路，
+        // 带用户登录 token）；网页版被地区/登录挡时兜底。
+        do {
+            let stills = try await JavDBAPIClient.shared
+                .scrapeStills(code: code)
+            if !stills.isEmpty {
+                return Result(stills: stills, source: "JavDB手动")
+            }
+        } catch {
+            // API 失败落到网页版，原因以网页版为准合并报告。
+            let apiReason = error.localizedDescription
+            do {
+                let stills = try await JavDBScraper()
+                    .scrapeStills(code: code)
+                if !stills.isEmpty {
+                    return Result(stills: stills,
+                                  source: "JavDB手动")
+                }
+            } catch {
+                return Result(reasons: [
+                    "JavDB API：\(apiReason)；网页：\(error.localizedDescription)（关VPN不行就开VPN，哪个通哪个）"])
+            }
+            return Result(reasons: ["JavDB API：\(apiReason)"])
+        }
         do {
             let stills = try await JavDBScraper()
                 .scrapeStills(code: code)
@@ -396,10 +431,10 @@ enum StillScraper {
         let label = ((g[1]) + g[2]).lowercased()
         let number = g[3]
         // 素人厂牌 MGStage 商品番号带数字前缀
-        // （GANA=318GANA、LUXU=259LUXU、MIUM=300MIUM、
+        // （GANA=200GANA、LUXU=259LUXU、MIUM=300MIUM、
         // SIRO=456SIRO），两种拼法都验，文件名带完整
         // 番号、错拼 403，不串片。
-        let prefixMap = ["gana": "318", "luxu": "259",
+        let prefixMap = ["gana": "200", "luxu": "259",
                          "mium": "300", "siro": "456"]
         var labelVariants = [label, label.uppercased()]
         if let prefix = prefixMap[label] {
@@ -412,9 +447,10 @@ enum StillScraper {
             segments.append("shirouto")
         }
         if label.hasSuffix("gana") { segments.append("nanpatv") }
-        for extra in ["prestige", "shirouto", "nanpatv", "nanpa",
-                      "nampatv", "giga", "mgstage", "realworks",
-                      "hmp", "bibian", "luxu", "mium"]
+        for extra in ["prestige", "prestigepremium", "shirouto",
+                      "nanpatv", "nanpa", "nampatv", "giga",
+                      "mgstage", "realworks", "hmp", "bibian",
+                      "luxu", "mium"]
         where !segments.contains(extra) { segments.append(extra) }
         var combos: [(segment: String, label: String)] = []
         for variant in labelVariants {
@@ -452,7 +488,7 @@ enum StillScraper {
         code: String
     ) async -> [String]? {
         // GANA 等素人厂牌商品番号带数字前缀，两种都试。
-        let prefixMap = ["GANA": "318", "LUXU": "259",
+        let prefixMap = ["GANA": "200", "LUXU": "259",
                          "MIUM": "300", "SIRO": "456"]
         var variants = [code]
         if let parts = FallbackScrapers.standardParts(from: code),
@@ -508,30 +544,44 @@ enum StillScraper {
         guard let cid = FallbackScrapers.contentID(from: code)
         else { return nil }
         for variant in [cid, "1" + cid] {
-            let url = "https://www.dmm.co.jp/digital/videoa/-/"
-                + "detail/=/cid=\(variant)/"
+            for url in ["https://www.dmm.co.jp/digital/videoa/-/"
+                        + "detail/=/cid=\(variant)/",
+                        "https://video.dmm.co.jp/av/content/"
+                        + "?id=\(variant)"] {
             if let html = await StillHTTP.fetchHTML(
                 url, referer: "https://www.dmm.co.jp/",
-                cookie: "age_check_done=1"),
+                cookie: "age_check_done=1; ckcy=1"),
                pageContainsCode(html, code: code),
-               let stills = await codeMatchedImages(
+                   let stills = await codeMatchedImages(
                 html: html, base: "https://www.dmm.co.jp",
                 code: code) {
                 return stills
+            }
             }
         }
         return nil
     }
 
     private static func r18Stills(code: String) async -> [String]? {
-        let url = "https://r18.dev/videos/vod/movies/detail/-/"
-            + "dvd_id=\(code)/json"
-        guard let html = await StillHTTP.fetchHTML(
-            url, referer: "https://r18.dev/"),
-              pageContainsCode(html, code: code)
-        else { return nil }
-        return await codeMatchedImages(
-            html: html, base: "https://r18.dev", code: code)
+        var urls = ["https://r18.dev/videos/vod/movies/detail/-/"
+                    + "dvd_id=\(code)/json"]
+        if let cid = FallbackScrapers.contentID(from: code) {
+            urls.append("https://r18.dev/videos/vod/movies/"
+                        + "detail/-/id=\(cid)/json")
+            urls.append("https://r18.dev/videos/vod/movies/"
+                        + "detail/-/id=1\(cid)/json")
+        }
+        for url in urls {
+            if let html = await StillHTTP.fetchHTML(
+                url, referer: "https://r18.dev/"),
+               !html.contains("Just a moment"),
+               pageContainsCode(html, code: code),
+               let stills = await codeMatchedImages(
+                html: html, base: "https://r18.dev", code: code) {
+                return stills
+            }
+        }
+        return nil
     }
 
     /// 通用详情页（AVBase/JavBus）：页面含番号且图片 URL
@@ -541,10 +591,26 @@ enum StillScraper {
                                    cookie: String? = nil) async -> [String]? {
         guard let html = await StillHTTP.fetchHTML(
             url, referer: base + "/", cookie: cookie),
+              !html.contains("driver-verify"),
               pageContainsCode(html, code: code)
         else { return nil }
         return await codeMatchedImages(
             html: html, base: base, code: code)
+    }
+
+    /// JavBus：主站现为验证码年龄门（driver-verify），
+    /// 镜像 .org 一并试；都挡就如实报原因。
+    private static func javBusStills(
+        code: String
+    ) async -> (stills: [String]?, reason: String?) {
+        for base in ["https://www.javbus.com",
+                     "https://www.javbus.org"] {
+            if let stills = await pageStills(
+                url: "\(base)/\(code)", base: base, code: code) {
+                return (stills, nil)
+            }
+        }
+        return (nil, "JavBus验证码年龄门挡住")
     }
 
     private static func fc2Stills(code: String) async -> [String]? {
@@ -744,6 +810,19 @@ enum StillScraper {
                !abs.contains("now_printing"),
                !results.contains(abs) {
                 results.append(abs)
+            }
+        }
+        // 裸 URL（JSON/懒加载 data 属性里没引号包裹的）。
+        let barePattern = #"(https?://[^\s"'<>]+\.(?:jpg|jpeg|png|webp)(?:\?[^\s"'<>]*)?)"#
+        for m in JavDBScraper.regexMatches(
+            pattern: barePattern, in: html,
+            options: [.caseInsensitive])
+        where m.count > 1 {
+            let cleaned = m[1].replacingOccurrences(
+                of: "\\/", with: "/")
+            if !cleaned.contains("now_printing"),
+               !results.contains(cleaned) {
+                results.append(cleaned)
             }
         }
         // JSON 里转义过的 URL（r18.dev）。
@@ -1186,7 +1265,7 @@ struct TrailerStillsSection: View {
         .task { store.migrateStillsToLocal(entryID: entry.id) }
         .fullScreenCover(item: Binding(
             get: { pagerIndex.map { StillPagerItem(index: $0) } },
-            set: { pagerIndex = $0?.index })) { item in
+            set: { pagerIndex = $0?.index ), nil) }) { item in
             StillPagerView(stills: stills, startIndex: item.index)
         }
         .sheet(isPresented: $showAll) {
@@ -1292,15 +1371,15 @@ struct StillAllGridView: View {
     }
 }
 
-/// 全屏原图：多大显示多大完整不裁切。自研分页手势：
-/// 左右滑换图、下滑退出（TabView 分页会被拖动手势抢，
-/// 故不用）；放大时分页手势停用，拖动只移图。
+/// 全屏原图：UIKit UIScrollView 分页（SwiftUI TabView 分页
+/// 被子视图拖动手势抢、真机左右滑不动，故换系统滚动分页）。
+/// 每页内层 scrollView 负责放大；下滑退出走竖直 pan，
+/// 只认明显竖直拖动，不抢横滑。
 struct StillPagerView: View {
     @Environment(\.dismiss) private var dismiss
     let stills: [String]
     @State private var index: Int
     @State private var dragY: CGFloat = 0
-    @State private var zoomed = false
 
     init(stills: [String], startIndex: Int) {
         self.stills = stills
@@ -1312,39 +1391,11 @@ struct StillPagerView: View {
             Color.black
                 .opacity(1.0 - Double(min(abs(dragY) / 500.0, 0.6)))
                 .ignoresSafeArea()
-            // 系统分页负责左右滑（自研手势会被缩放拖动抢，
-            // 真机滑不动）；下滑退出走 simultaneous 手势，
-            // 只认明显竖直拖动，不抢横滑。
-            TabView(selection: $index) {
-                ForEach(Array(stills.enumerated()),
-                        id: \.offset) { i, url in
-                    ZoomableStillView(urlString: url,
-                                      zoomed: $zoomed)
-                        .tag(i)
-                }
+            StillPagerUIKit(stills: stills, index: $index,
+                            dragY: $dragY) {
+                dismiss()
             }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .scrollDisabled(zoomed)
-            .offset(y: dragY)
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 24)
-                    .onChanged { value in
-                        guard !zoomed else { return }
-                        let w = value.translation.width
-                        let h = value.translation.height
-                        if h > 0, abs(h) > abs(w) * 1.6 {
-                            dragY = h
-                        }
-                    }
-                    .onEnded { _ in
-                        if dragY > 110 {
-                            dismiss()
-                        } else {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                dragY = 0
-                            }
-                        }
-                    })
+            .ignoresSafeArea()
             VStack {
                 HStack {
                     Button {
@@ -1362,73 +1413,170 @@ struct StillPagerView: View {
                 Spacer()
             }
         }
-        .onAppear { preload(around: index) }
-        .onChange(of: index) { preload(around: $0) }
-    }
-
-    private func preload(around i: Int) {
-        for j in [i - 1, i + 1] where stills.indices.contains(j) {
-            Task {
-                _ = await StillImageLoader.load(
-                    stills[j], maxPixel: 2600)
-            }
-        }
     }
 }
 
-struct ZoomableStillView: View {
-    let urlString: String
-    @Binding var zoomed: Bool
-    @State private var scale: CGFloat = 1
-    @State private var lastScale: CGFloat = 1
-    @State private var offset: CGSize = .zero
-    @State private var lastOffset: CGSize = .zero
+struct StillPagerUIKit: UIViewRepresentable {
+    let stills: [String]
+    @Binding var index: Int
+    @Binding var dragY: CGFloat
+    let onDismiss: () -> Void
 
-    var body: some View {
-        GeometryReader { geo in
-            StillImageView(urlString: urlString, maxPixel: 2600)
-                .frame(width: geo.size.width, height: geo.size.height)
-                .scaleEffect(scale)
-                .offset(offset)
-                .gesture(
-                    MagnificationGesture()
-                        .onChanged { value in
-                            scale = min(max(lastScale * value, 1), 5)
-                            zoomed = scale > 1.05
-                        }
-                        .onEnded { _ in
-                            lastScale = scale
-                            zoomed = scale > 1.05
-                            if scale <= 1 {
-                                offset = .zero
-                                lastOffset = .zero
-                                zoomed = false
-                            }
-                        })
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 2)
-                        .onChanged { value in
-                            guard scale > 1 else { return }
-                            offset = CGSize(
-                                width: lastOffset.width
-                                    + value.translation.width,
-                                height: lastOffset.height
-                                    + value.translation.height)
-                        }
-                        .onEnded { _ in lastOffset = offset })
-                .onTapGesture(count: 2) {
-                    withAnimation {
-                        if scale > 1 {
-                            scale = 1; lastScale = 1
-                            offset = .zero; lastOffset = .zero
-                            zoomed = false
-                        } else {
-                            scale = 2.5; lastScale = 2.5
-                            zoomed = true
-                        }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UIScrollView {
+        let scroll = UIScrollView()
+        scroll.isPagingEnabled = true
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.showsVerticalScrollIndicator = false
+        scroll.backgroundColor = .clear
+        scroll.delegate = context.coordinator
+        scroll.contentInsetAdjustmentBehavior = .never
+        context.coordinator.outer = scroll
+        for (i, url) in stills.enumerated() {
+            let page = UIScrollView()
+            page.minimumZoomScale = 1
+            page.maximumZoomScale = 4
+            page.showsHorizontalScrollIndicator = false
+            page.showsVerticalScrollIndicator = false
+            page.backgroundColor = .clear
+            page.delegate = context.coordinator
+            page.tag = i
+            let imageView = UIImageView()
+            imageView.contentMode = .scaleAspectFit
+            imageView.tag = 100
+            page.addSubview(imageView)
+            scroll.addSubview(page)
+            context.coordinator.pages.append(page)
+            Task { @MainActor in
+                if let image = await StillImageLoader.load(
+                    url, maxPixel: 2600) {
+                    imageView.image = image
+                }
+            }
+            let doubleTap = UITapGestureRecognizer(
+                target: context.coordinator,
+                action: #selector(Coordinator.doubleTapped(_:)))
+            doubleTap.numberOfTapsRequired = 2
+            page.addGestureRecognizer(doubleTap)
+        }
+        let pan = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.panned(_:)))
+        pan.delegate = context.coordinator
+        scroll.addGestureRecognizer(pan)
+        return scroll
+    }
+
+    func updateUIView(_ scroll: UIScrollView, context: Context) {
+        context.coordinator.parent = self
+        let size = scroll.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        if context.coordinator.lastSize != size {
+            context.coordinator.lastSize = size
+            scroll.contentSize = CGSize(
+                width: size.width * CGFloat(stills.count),
+                height: size.height)
+            for (i, page) in context.coordinator.pages.enumerated() {
+                page.frame = CGRect(
+                    x: size.width * CGFloat(i), y: 0,
+                    width: size.width, height: size.height)
+                page.contentSize = size
+                if let imageView = page.viewWithTag(100) {
+                    imageView.frame = CGRect(origin: .zero, size: size)
+                }
+            }
+            scroll.contentOffset = CGPoint(
+                x: size.width * CGFloat(index), y: 0)
+        }
+        scroll.transform = CGAffineTransform(
+            translationX: 0, y: dragY)
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate,
+                             UIGestureRecognizerDelegate {
+        var parent: StillPagerUIKit
+        weak var outer: UIScrollView?
+        var pages: [UIScrollView] = []
+        var lastSize: CGSize = .zero
+
+        init(parent: StillPagerUIKit) { self.parent = parent }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            scrollView.viewWithTag(100)
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            guard scrollView === outer,
+                  scrollView.bounds.width > 0 else { return }
+            let page = Int(round(
+                scrollView.contentOffset.x / scrollView.bounds.width))
+            let clamped = min(max(page, 0), parent.stills.count - 1)
+            if parent.index != clamped { parent.index = clamped }
+            // 离开的页复位缩放，回来不卡在放大状态。
+            for (i, p) in pages.enumerated() where i != clamped {
+                p.setZoomScale(1, animated: false)
+            }
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            guard let imageView = scrollView.viewWithTag(100)
+            else { return }
+            let w = max((scrollView.bounds.width
+                         - scrollView.contentSize.width) / 2, 0)
+            let h = max((scrollView.bounds.height
+                         - scrollView.contentSize.height) / 2, 0)
+            imageView.center = CGPoint(
+                x: scrollView.contentSize.width / 2 + w,
+                y: scrollView.contentSize.height / 2 + h)
+            // 放大时锁外层分页，拖动只移图。
+            outer?.isScrollEnabled = scrollView.zoomScale <= 1.01
+        }
+
+        @objc func doubleTapped(_ gesture: UITapGestureRecognizer) {
+            guard let page = gesture.view as? UIScrollView
+            else { return }
+            if page.zoomScale > 1.01 {
+                page.setZoomScale(1, animated: true)
+            } else {
+                page.setZoomScale(2.5, animated: true)
+            }
+        }
+
+        @objc func panned(_ gesture: UIPanGestureRecognizer) {
+            guard let outer else { return }
+            let t = gesture.translation(in: outer)
+            switch gesture.state {
+            case .changed:
+                if t.y > 0, abs(t.y) > abs(t.x) * 1.6,
+                   pages[safe: parent.index]?.zoomScale ?? 1 <= 1.01 {
+                    parent.dragY = t.y
+                }
+            case .ended, .cancelled:
+                if parent.dragY > 110 {
+                    parent.onDismiss()
+                } else {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        parent.dragY = 0
                     }
                 }
+            default:
+                break
+            }
         }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool { true }
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
     }
 }
 

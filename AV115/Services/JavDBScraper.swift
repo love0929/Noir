@@ -221,6 +221,15 @@ struct JavDBScraper {
         if html.contains("Just a moment") || html.contains("cf-challenge") {
             throw JavDBError.blocked("触发 Cloudflare 验证")
         }
+        // 登录/年龄确认拦截页也是 200，但没有搜索结果，
+        // 以前误报「未找到番号」。识别出来报真实原因。
+        if !html.contains("/v/")
+            && (html.contains("請登入") || html.contains("请登录")
+                || html.contains("登入後") || html.contains("登录后")
+                || html.contains("age-verify")
+                || html.contains("未滿18") || html.contains("未满18")) {
+            throw JavDBError.blocked("被登录/年龄确认页拦截")
+        }
         return html
     }
 

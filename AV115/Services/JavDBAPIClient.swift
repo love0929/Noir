@@ -190,6 +190,94 @@ actor JavDBAPIClient {
         throw lastNotFound ?? JavDBAPIError.notFound(code)
     }
 
+    /// 手动 JavDB 刮剧照：走 API 搜索+详情（带登录 token，
+    /// 与元数据刮削同一条路），详情里递归收集剧照大图，
+    /// 排除封面/头像。番号二次校验，不串片。
+    func scrapeStills(code: String) async throws -> [String] {
+        var lastNotFound: Error?
+        for variant in Self.codeVariants(code) {
+            let movies = try await searchMovies(keyword: variant)
+            guard let id = Self.resolveMovieID(
+                in: movies, number: code) else {
+                lastNotFound = JavDBAPIError.notFound(code)
+                continue
+            }
+            let fields = try await movieDetail(id: id)
+            if let detailNumber = Self.stringValue(fields["number"]),
+               !detailNumber.isEmpty,
+               CodeExtractor.normalizeKey(detailNumber)
+                   != CodeExtractor.normalizeKey(code) {
+                throw JavDBAPIError.mismatch(
+                    "目标番号 \(code)，详情番号 \(detailNumber)")
+            }
+            let stills = Self.extractStillURLs(fields: fields)
+            if stills.isEmpty {
+                throw JavDBAPIError.server(
+                    "API 详情里没有剧照（可能需 VIP 或该片无预览图）")
+            }
+            return stills
+        }
+        throw lastNotFound ?? JavDBAPIError.notFound(code)
+    }
+
+    /// 详情字段递归收集图片 URL：优先剧照类键名
+    /// （preview/sample/screenshot/still），排除封面与头像键。
+    static func extractStillURLs(fields: [String: Any]) -> [String] {
+        let coverKeys: Set<String> = [
+            "cover_url", "cover", "thumb_url", "thumbnail_url",
+            "avatar_url", "avatar", "image_url"]
+        var preferred: [String] = []
+        var others: [String] = []
+        func isImageURL(_ value: String) -> Bool {
+            let lower = value.lowercased()
+            return lower.hasPrefix("http")
+                && (lower.contains(".jpg") || lower.contains(".jpeg")
+                    || lower.contains(".png")
+                    || lower.contains(".webp"))
+        }
+        func walk(_ value: Any, key: String) {
+            let lowerKey = key.lowercased()
+            if coverKeys.contains(lowerKey)
+                || lowerKey.contains("avatar")
+                || lowerKey.contains("actor") { return }
+            switch value {
+            case let string as String:
+                guard isImageURL(string),
+                      let url = normalizedImageURL(string)
+                else { return }
+                let stillKey = lowerKey.contains("preview")
+                    || lowerKey.contains("sample")
+                    || lowerKey.contains("screenshot")
+                    || lowerKey.contains("still")
+                    || lowerKey.contains("gallery")
+                if stillKey {
+                    if !preferred.contains(url) {
+                        preferred.append(url)
+                    }
+                } else if !others.contains(url) {
+                    others.append(url)
+                }
+            case let array as [Any]:
+                for item in array { walk(item, key: key) }
+            case let dict as [String: Any]:
+                // 剧照对象优先取大图键。
+                for bigKey in ["large_url", "large", "url", "src",
+                               "href", "image_url", "thumb_url"] {
+                    if let v = dict[bigKey] {
+                        walk(v, key: key)
+                        return
+                    }
+                }
+                for (k, v) in dict { walk(v, key: k) }
+            default:
+                break
+            }
+        }
+        for (key, value) in fields { walk(value, key: key) }
+        let picked = preferred.isEmpty ? others : preferred
+        return Array(picked.prefix(20))
+    }
+
     /// 番号变体：原样大写、去分隔符、字母与数字间补连字符。去重保序。
     static func codeVariants(_ code: String) -> [String] {
         let upper = code.uppercased().trimmingCharacters(in: .whitespaces)
