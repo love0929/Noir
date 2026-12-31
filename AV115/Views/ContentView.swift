@@ -69,6 +69,19 @@ struct ContentView: View {
                 .environmentObject(store)
                 .interactiveDismissDisabled(true)
         }
+        // 手动 JavDB 剧照预览确认：刮完先看，保存才入库。
+        // 没刮到清单打开时由清单自己呈现，根视图不抢。
+        .sheet(item: Binding(
+            get: { (isLocked || store.javDBPreviewHostInMissedList)
+                ? nil : store.javDBStillPreview },
+            set: { if $0 == nil {
+                store.resolveJavDBStillPreview(save: false)
+            } }
+        )) { preview in
+            JavDBStillPreviewView(preview: preview)
+                .environmentObject(store)
+                .interactiveDismissDisabled(true)
+        }
         // 文件 App 里点 .kinobackup 备份包直接导入合并。
         .onOpenURL { url in
             guard url.pathExtension.lowercased() == "kinobackup"
@@ -1623,7 +1636,7 @@ struct SettingsView: View {
 
 extension SettingsView {
     /// 关于页版本（2.0 全新 UI）。
-    static var versionText: String { "v2.8.6" }
+    static var versionText: String { "v2.8.7" }
 }
 
 // MARK: - 设置行组件

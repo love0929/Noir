@@ -16,6 +16,15 @@ struct StillMiss: Identifiable, Hashable {
     var id: String { entryID }
 }
 
+/// 手动 JavDB 刮到的剧照预览：确认保存前不下载、不入库，
+/// 串了点「不要」一张不存。
+struct JavDBStillPreview: Identifiable {
+    let entryID: String
+    let code: String
+    let urls: [String]
+    var id: String { entryID }
+}
+
 // MARK: - HTTP（短超时、不跟重定向验真图）
 
 final class StillNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
@@ -873,11 +882,126 @@ extension LibraryStore {
     /// 批量刮剧照：并发 4 部、渠道并行短超时，
     /// 一个不再一分钟；结果按原序回填不串片。
     /// 完成回调没刮到清单（番号+原因），竖排显示。
+    /// 手动 JavDB：逐部刮、逐部预览确认，点保存才下载
+    /// 存本地入库，点不要一张不存；不静默批量入库。
+    private func scrapeStillsManualJavDB(
+        ids: [String],
+        completion: @escaping ([StillMiss]) -> Void
+    ) {
+        isScraping = true
+        progressText = "JavDB手动刮剧照（0/\(ids.count)）"
+        Task { @MainActor in
+            var missed: [StillMiss] = []
+            var ok = 0
+            for (offset, id) in ids.enumerated() {
+                if !isScraping { break }
+                guard let entry = entry(code: id) else { continue }
+                progressText = "JavDB手动刮剧照"
+                    + "（\(offset)/\(ids.count)） \(entry.code)"
+                let result = await StillScraper.manualJavDB(
+                    code: entry.code)
+                if result.stills.isEmpty {
+                    missed.append(StillMiss(
+                        entryID: id, code: entry.code,
+                        reason: result.reasons
+                            .joined(separator: "；")))
+                    continue
+                }
+                let save = await awaitJavDBStillPreview(
+                    JavDBStillPreview(entryID: id,
+                                      code: entry.code,
+                                      urls: result.stills))
+                guard save else { continue }
+                progressText = "正在保存剧照 \(entry.code)"
+                let refs = await StillLocalStore.store(
+                    urls: result.stills, code: entry.code)
+                if refs.isEmpty {
+                    missed.append(StillMiss(
+                        entryID: id, code: entry.code,
+                        reason: "剧照下载存本地失败（网络/VPN）"))
+                } else {
+                    applyStills(entryID: id, code: entry.code,
+                                refs: refs,
+                                source: result.source)
+                    ok += 1
+                }
+                saveCache()
+            }
+            saveCache()
+            isScraping = false
+            progressText = "JavDB手动刮剧照完成：保存 \(ok) 部"
+                + (missed.isEmpty ? ""
+                   : "，没刮到 \(missed.count) 部")
+            completion(missed)
+        }
+    }
+
+    private func awaitJavDBStillPreview(
+        _ preview: JavDBStillPreview
+    ) async -> Bool {
+        await withCheckedContinuation { continuation in
+            javDBPreviewContinuation = continuation
+            javDBStillPreview = preview
+        }
+    }
+
+    func resolveJavDBStillPreview(save: Bool) {
+        javDBStillPreview = nil
+        javDBPreviewContinuation?.resume(returning: save)
+        javDBPreviewContinuation = nil
+    }
+
+    private func applyStills(entryID: String, code: String,
+                             refs: [String], source: String?) {
+        guard let index = entryIndex(identityOrCode: entryID)
+        else { return }
+        if entries[index].metadata == nil {
+            entries[index].metadata = MovieMetadata(
+                code: code, title: code, coverURL: nil,
+                actresses: [], releaseDate: nil, duration: nil,
+                maker: nil, series: nil, tags: [], rating: nil,
+                detailURL: nil, scrapedAt: Date(),
+                stillURLs: refs, trailerURL: nil,
+                stillSource: source)
+        } else {
+            entries[index].metadata?.stillURLs = refs
+            entries[index].metadata?.stillSource = source
+        }
+    }
+
+    /// 删除这部片的全部剧照：本地文件 + 引用一起清，
+    /// 角标随引用消失；影片、封面、预告片不动。
+    /// 同一文件仍被其他条目引用时保留文件。
+    func deleteStills(entryID: String) {
+        guard let index = entryIndex(identityOrCode: entryID)
+        else { return }
+        let code = entries[index].code
+        entries[index].metadata?.stillURLs = nil
+        entries[index].metadata?.stillSource = nil
+        let stillReferenced = Set(entries.flatMap {
+            $0.metadata?.stillURLs ?? []
+        }.compactMap { StillLocalStore.key(fromRef: $0) })
+        for n in 1...30 {
+            let key = "\(code)-still-\(n)"
+            if !stillReferenced.contains(key) {
+                CoverCache.shared.remove(code: key)
+            }
+        }
+        saveCache()
+    }
+
     func scrapeStills(entryIDs: Set<String>,
                       manualJavDB: Bool,
                       completion: @escaping ([StillMiss]) -> Void) {
         guard !isScanning, !isScraping else {
             completion([]); return
+        }
+        if manualJavDB {
+            let ids = Array(entryIDs)
+            guard !ids.isEmpty else { completion([]); return }
+            scrapeStillsManualJavDB(ids: ids,
+                                    completion: completion)
+            return
         }
         let ids = Array(entryIDs)
         guard !ids.isEmpty else { completion([]); return }
@@ -1071,6 +1195,33 @@ enum StillImageLoader {
         c.countLimit = 120
         return c
     }()
+
+    /// 本地缓存图同步解码：大图打开时当前页先画出来，
+    /// 不等异步任务、不靠手势刷新（黑屏修复）。
+    static func syncLocalImage(_ urlString: String,
+                               maxPixel: CGFloat) -> UIImage? {
+        let key = "\(urlString)|\(Int(maxPixel))" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let localKey = StillLocalStore.key(fromRef: urlString),
+              let data = CoverCache.shared.cachedData(for: localKey),
+              let source = CGImageSourceCreateWithData(
+                data as CFData, nil)
+        else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, options as CFDictionary)
+        else { return nil }
+        let image = UIImage(cgImage: cg)
+        cache.setObject(image, forKey: key,
+                        cost: Int(image.size.width
+                                  * image.size.height * 4))
+        return image
+    }
 
     static func load(_ urlString: String,
                      maxPixel: CGFloat) async -> UIImage? {
@@ -1426,8 +1577,8 @@ struct StillPagerUIKit: UIViewRepresentable {
         Coordinator(parent: self)
     }
 
-    func makeUIView(context: Context) -> UIScrollView {
-        let scroll = UIScrollView()
+    func makeUIView(context: Context) -> StillPagerScrollView {
+        let scroll = StillPagerScrollView()
         scroll.isPagingEnabled = true
         scroll.showsHorizontalScrollIndicator = false
         scroll.showsVerticalScrollIndicator = false
@@ -1435,6 +1586,9 @@ struct StillPagerUIKit: UIViewRepresentable {
         scroll.delegate = context.coordinator
         scroll.contentInsetAdjustmentBehavior = .never
         context.coordinator.outer = scroll
+        scroll.onLayout = { [weak coordinator = context.coordinator] in
+            coordinator?.layoutPages()
+        }
         for (i, url) in stills.enumerated() {
             let page = UIScrollView()
             page.minimumZoomScale = 1
@@ -1447,13 +1601,23 @@ struct StillPagerUIKit: UIViewRepresentable {
             let imageView = UIImageView()
             imageView.contentMode = .scaleAspectFit
             imageView.tag = 100
+            // 当前页和邻页同步从本地缓存画好再呈现，
+            // 打开大图不黑屏；其余页异步补。
+            if abs(i - index) <= 1 {
+                imageView.image = StillImageLoader.syncLocalImage(
+                    url, maxPixel: 2600)
+            }
             page.addSubview(imageView)
             scroll.addSubview(page)
             context.coordinator.pages.append(page)
-            Task { @MainActor in
-                if let image = await StillImageLoader.load(
-                    url, maxPixel: 2600) {
-                    imageView.image = image
+            if imageView.image == nil {
+                Task { @MainActor in
+                    if let image = await StillImageLoader.load(
+                        url, maxPixel: 2600) {
+                        imageView.image = image
+                        imageView.setNeedsDisplay()
+                        page.setNeedsLayout()
+                    }
                 }
             }
             let doubleTap = UITapGestureRecognizer(
@@ -1467,42 +1631,68 @@ struct StillPagerUIKit: UIViewRepresentable {
             action: #selector(Coordinator.panned(_:)))
         pan.delegate = context.coordinator
         scroll.addGestureRecognizer(pan)
+        context.coordinator.dismissPan = pan
         return scroll
     }
 
-    func updateUIView(_ scroll: UIScrollView, context: Context) {
+    func updateUIView(_ scroll: StillPagerScrollView,
+                      context: Context) {
         context.coordinator.parent = self
-        let size = scroll.bounds.size
-        guard size.width > 0, size.height > 0 else { return }
-        if context.coordinator.lastSize != size {
-            context.coordinator.lastSize = size
-            scroll.contentSize = CGSize(
-                width: size.width * CGFloat(stills.count),
-                height: size.height)
-            for (i, page) in context.coordinator.pages.enumerated() {
-                page.frame = CGRect(
-                    x: size.width * CGFloat(i), y: 0,
-                    width: size.width, height: size.height)
-                page.contentSize = size
-                if let imageView = page.viewWithTag(100) {
-                    imageView.frame = CGRect(origin: .zero, size: size)
-                }
-            }
-            scroll.contentOffset = CGPoint(
-                x: size.width * CGFloat(index), y: 0)
+        context.coordinator.layoutPages()
+        if !context.coordinator.isDismissDragging {
+            scroll.transform = CGAffineTransform(
+                translationX: 0, y: dragY)
         }
-        scroll.transform = CGAffineTransform(
-            translationX: 0, y: dragY)
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate,
                              UIGestureRecognizerDelegate {
         var parent: StillPagerUIKit
-        weak var outer: UIScrollView?
+        weak var outer: StillPagerScrollView?
+        weak var dismissPan: UIPanGestureRecognizer?
         var pages: [UIScrollView] = []
         var lastSize: CGSize = .zero
+        var isDismissDragging = false
 
         init(parent: StillPagerUIKit) { self.parent = parent }
+
+        /// 每次布局都确保页框/图框/偏移就位，不只靠
+        /// SwiftUI update 时机（此前图框为零、黑屏，
+        /// 滑动触发布局才显出来）。
+        func layoutPages() {
+            guard let outer else { return }
+            let size = outer.bounds.size
+            guard size.width > 0, size.height > 0 else { return }
+            let sizeChanged = lastSize != size
+            if sizeChanged { lastSize = size }
+            let contentSize = CGSize(
+                width: size.width * CGFloat(parent.stills.count),
+                height: size.height)
+            if outer.contentSize != contentSize {
+                outer.contentSize = contentSize
+            }
+            for (i, page) in pages.enumerated() {
+                let frame = CGRect(
+                    x: size.width * CGFloat(i), y: 0,
+                    width: size.width, height: size.height)
+                if page.frame != frame { page.frame = frame }
+                if page.zoomScale <= 1.01 {
+                    if page.contentSize != size {
+                        page.contentSize = size
+                    }
+                    if let imageView = page.viewWithTag(100),
+                       imageView.frame.size != size {
+                        imageView.frame = CGRect(
+                            origin: .zero, size: size)
+                    }
+                }
+            }
+            if sizeChanged, !outer.isDragging,
+               !outer.isDecelerating {
+                outer.contentOffset = CGPoint(
+                    x: size.width * CGFloat(parent.index), y: 0)
+            }
+        }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
             scrollView.viewWithTag(100)
@@ -1515,7 +1705,6 @@ struct StillPagerUIKit: UIViewRepresentable {
                 scrollView.contentOffset.x / scrollView.bounds.width))
             let clamped = min(max(page, 0), parent.stills.count - 1)
             if parent.index != clamped { parent.index = clamped }
-            // 离开的页复位缩放，回来不卡在放大状态。
             for (i, p) in pages.enumerated() where i != clamped {
                 p.setZoomScale(1, animated: false)
             }
@@ -1531,7 +1720,6 @@ struct StillPagerUIKit: UIViewRepresentable {
             imageView.center = CGPoint(
                 x: scrollView.contentSize.width / 2 + w,
                 y: scrollView.contentSize.height / 2 + h)
-            // 放大时锁外层分页，拖动只移图。
             outer?.isScrollEnabled = scrollView.zoomScale <= 1.01
         }
 
@@ -1545,20 +1733,62 @@ struct StillPagerUIKit: UIViewRepresentable {
             }
         }
 
+        /// 只认明显向下的竖直拖动：横滑不误触，
+        /// 放大状态不触发下滑退出。
+        func gestureRecognizerShouldBegin(
+            _ gestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard gestureRecognizer === dismissPan,
+                  let pan = gestureRecognizer
+                    as? UIPanGestureRecognizer,
+                  let outer else { return true }
+            let v = pan.velocity(in: outer)
+            let zoom = pages[safe: parent.index]?.zoomScale ?? 1
+            return zoom <= 1.01 && v.y > 0
+                && abs(v.y) > abs(v.x) * 1.4
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool {
+            // 下滑手势不与分页/放大拖动同时识别，
+            // 方向判定赢了就只跟手下滑。
+            gestureRecognizer !== dismissPan
+                && other !== dismissPan
+        }
+
+        /// 图片直接跟手指走：位移即时写 transform，
+        /// 背景渐淡由 dragY 同步；够距离松手退出，
+        /// 不够弹回原位。
         @objc func panned(_ gesture: UIPanGestureRecognizer) {
             guard let outer else { return }
             let t = gesture.translation(in: outer)
             switch gesture.state {
+            case .began:
+                isDismissDragging = true
+                outer.panGestureRecognizer.isEnabled = false
             case .changed:
-                if t.y > 0, abs(t.y) > abs(t.x) * 1.6,
-                   pages[safe: parent.index]?.zoomScale ?? 1 <= 1.01 {
-                    parent.dragY = t.y
-                }
-            case .ended, .cancelled:
-                if parent.dragY > 110 {
+                let y = max(t.y, 0)
+                outer.transform = CGAffineTransform(
+                    translationX: 0, y: y)
+                parent.dragY = y
+                outer.contentOffset.x = outer.bounds.width
+                    * CGFloat(parent.index)
+            case .ended, .cancelled, .failed:
+                isDismissDragging = false
+                outer.panGestureRecognizer.isEnabled = true
+                let y = max(t.y, 0)
+                let velocity = gesture.velocity(in: outer).y
+                if y > 110 || (y > 40 && velocity > 900) {
                     parent.onDismiss()
                 } else {
-                    withAnimation(.easeOut(duration: 0.2)) {
+                    UIView.animate(
+                        withDuration: 0.25, delay: 0,
+                        options: [.curveEaseOut]) {
+                        outer.transform = .identity
+                    }
+                    withAnimation(.easeOut(duration: 0.25)) {
                         parent.dragY = 0
                     }
                 }
@@ -1566,17 +1796,97 @@ struct StillPagerUIKit: UIViewRepresentable {
                 break
             }
         }
+    }
+}
 
-        func gestureRecognizer(
-            _ gestureRecognizer: UIGestureRecognizer,
-            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
-        ) -> Bool { true }
+/// 布局回调滚动视图：bounds 一定就排页，不等手势。
+final class StillPagerScrollView: UIScrollView {
+    var onLayout: (() -> Void)?
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayout?()
     }
 }
 
 private extension Array {
     subscript(safe index: Int) -> Element? {
         indices.contains(index) ? self[index] : nil
+    }
+}
+
+// MARK: - JavDB 剧照预览确认（保存才入库）
+
+struct JavDBStillPreviewView: View {
+    @EnvironmentObject private var store: LibraryStore
+    let preview: JavDBStillPreview
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(preview.code) · 来源 JavDB")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                    Text("刮到 \(preview.urls.count) 张剧照")
+                        .font(.system(size: 22, weight: .bold))
+                    Text("先看对不对，确认了才保存，串了就不要")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                }
+                ScrollView {
+                    LazyVGrid(columns: [
+                        GridItem(.flexible(), spacing: 10),
+                        GridItem(.flexible(), spacing: 10),
+                        GridItem(.flexible(), spacing: 10),
+                    ], spacing: 10) {
+                        ForEach(Array(preview.urls.enumerated()),
+                                id: \.offset) { index, url in
+                            StillImageView(urlString: url,
+                                           maxPixel: 800)
+                                .aspectRatio(3.0 / 2.0,
+                                             contentMode: .fit)
+                                .background(Color.secondary
+                                    .opacity(0.12))
+                                .clipShape(RoundedRectangle(
+                                    cornerRadius: 10))
+                                .overlay(alignment: .bottomTrailing) {
+                                    Text("\(index + 1)")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            Color.black.opacity(0.55),
+                                            in: Capsule())
+                                        .padding(5)
+                                }
+                        }
+                    }
+                }
+                HStack(spacing: 12) {
+                    Button {
+                        store.resolveJavDBStillPreview(save: false)
+                    } label: {
+                        Text("不要")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered)
+                    .foregroundStyle(.red)
+                    Button {
+                        store.resolveJavDBStillPreview(save: true)
+                    } label: {
+                        Text("保存剧照")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(16)
+            .navigationTitle("JavDB 剧照")
+            .navigationBarTitleDisplayMode(.inline)
+        }
     }
 }
 
@@ -1631,13 +1941,30 @@ struct StillMissedListView: View {
                 }
             }
             .overlay {
-                if store.isScraping {
+                if store.isScraping
+                    && store.javDBStillPreview == nil {
                     ProgressView(store.progressText)
                         .padding()
                         .background(.regularMaterial,
                                     in: RoundedRectangle(cornerRadius: 14))
                 }
             }
+        }
+        .onAppear {
+            store.javDBPreviewHostInMissedList = true
+        }
+        .onDisappear {
+            store.javDBPreviewHostInMissedList = false
+        }
+        .sheet(item: Binding(
+            get: { store.javDBStillPreview },
+            set: { if $0 == nil {
+                store.resolveJavDBStillPreview(save: false)
+            } }
+        )) { preview in
+            JavDBStillPreviewView(preview: preview)
+                .environmentObject(store)
+                .interactiveDismissDisabled(true)
         }
     }
 

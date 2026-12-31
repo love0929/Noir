@@ -33,6 +33,7 @@ struct LibraryView: View {
     /// （iPad 全部 277 个胶囊下滑卡顿，用户手动
     /// 展开才显示全部）；仅本次会话，重启回默认。
     @State private var genreExpanded = false
+    @State private var deleteStillsEntryID: String?
 
     private var visible: [LibraryEntry] { store.visibleEntries }
 
@@ -82,6 +83,25 @@ struct LibraryView: View {
             .background(AppTheme.background.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .playerCover(item: $playbackRequest, store: store)
+            .confirmationDialog(
+                "删除这部影片的剧照？",
+                isPresented: Binding(
+                    get: { deleteStillsEntryID != nil },
+                    set: { if !$0 { deleteStillsEntryID = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("删除此剧照", role: .destructive) {
+                    if let id = deleteStillsEntryID {
+                        store.deleteStills(entryID: id)
+                    }
+                    deleteStillsEntryID = nil
+                }
+                Button("取消", role: .cancel) {
+                    deleteStillsEntryID = nil
+                }
+            } message: {
+                Text("只删这部片的全部剧照，影片、封面、预告片不动。")
+            }
         }
         .immersiveStatusBar()
         .onChange(of: sortOrder) { order in
@@ -407,6 +427,11 @@ struct LibraryView: View {
             } label: {
                 Label("播放", systemImage: "play.fill")
             }
+        }
+        Button(role: .destructive) {
+            deleteStillsEntryID = entry.id
+        } label: {
+            Label("删除此剧照", systemImage: "trash")
         }
         if store.progress(for: entry.id) != nil {
             Button(role: .destructive) {
@@ -889,6 +914,7 @@ struct EntryGridView: View {
     @State private var selectedCodes: Set<String> = []
     @State private var showDeleteConfirm = false
     @State private var singleDeleteCode: String?
+    @State private var deleteStillsCode: String?
     @State private var showMovePicker = false
     @State private var stillMissed: [StillMiss] = []
     @State private var showStillMissed = false
@@ -1003,6 +1029,12 @@ struct EntryGridView: View {
                                         Label("播放",
                                               systemImage: "play.fill")
                                     }
+                                }
+                                Button(role: .destructive) {
+                                    deleteStillsCode = entry.id
+                                } label: {
+                                    Label("删除此剧照",
+                                          systemImage: "trash")
                                 }
                                 Button(role: .destructive) {
                                     singleDeleteCode = entry.id
@@ -1168,6 +1200,23 @@ struct EntryGridView: View {
             Button("取消", role: .cancel) { singleDeleteCode = nil }
         } message: {
             Text("只删除媒体库导入记录，不会删除 115 网盘源文件。")
+        }
+        .confirmationDialog(
+            "删除这部影片的剧照？",
+            isPresented: Binding(
+                get: { deleteStillsCode != nil },
+                set: { if !$0 { deleteStillsCode = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("删除此剧照", role: .destructive) {
+                if let code = deleteStillsCode {
+                    store.deleteStills(entryID: code)
+                }
+                deleteStillsCode = nil
+            }
+            Button("取消", role: .cancel) { deleteStillsCode = nil }
+        } message: {
+            Text("只删这部片的全部剧照，影片、封面、预告片不动。")
         }
         // 全页排序只在用户点选时写入。此前靠 @State
         // 初值 + onChange 回写：NavigationLink 目的地

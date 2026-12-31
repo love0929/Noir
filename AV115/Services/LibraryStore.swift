@@ -1129,6 +1129,12 @@ final class LibraryStore: ObservableObject {
     @Published var isPlayerPresented = false
     @Published var isScanning = false
     @Published var isScraping = false
+    /// 手动 JavDB 刮到的剧照预览（确认保存才下载入库）。
+    @Published var javDBStillPreview: JavDBStillPreview?
+    /// 没刮到清单打开时预览由清单呈现，根视图让位。
+    @Published var javDBPreviewHostInMissedList = false
+    var javDBPreviewContinuation:
+        CheckedContinuation<Bool, Never>?
     /// 手动刮削时顺带同步女优大头照进行中，女优页据此提示。
     @Published var isRefreshingActressInfo = false
     @Published var progressText: String = ""
@@ -2401,6 +2407,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func cancelWork() {
+        resolveJavDBStillPreview(save: false)
         workTask?.cancel()
         isScanning = false
         isScraping = false
