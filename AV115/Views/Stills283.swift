@@ -25,7 +25,7 @@ struct JavDBStillPreview: Identifiable {
     }
     let entryID: String
     let code: String
-    /// 大图/小图成对：预览看小图，保存下大图。
+    /// 大图/小图成对：预览直接看大图（小图图床被挡），保存复用。
     let items: [Item]
     var urls: [String] { items.map { $0.large } }
     /// 批量手动时预览页多一个「停止批量」按钮。
@@ -1272,6 +1272,29 @@ enum StillLocalStore {
     }
 }
 
+
+/// 预览原图加载闸门：同时最多 4 张，分批上，
+/// 不让 20 张一起冲图床触发限流。
+actor StillLoadGate {
+    static let shared = StillLoadGate(limit: 4)
+    private let limit: Int
+    private var running = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    init(limit: Int) { self.limit = limit }
+    func acquire() async {
+        if running < limit { running += 1; return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func release() {
+        if waiters.isEmpty {
+            running = max(0, running - 1)
+        } else {
+            // 名额直接转交队首，running 不变。
+            waiters.removeFirst().resume()
+        }
+    }
+}
+
 enum StillImageLoader {
     /// 预览时下载的原图数据缓存：保存剧照直接复用，
     /// 不重复请求 JavDB，减少封控风险。
@@ -1316,7 +1339,38 @@ enum StillImageLoader {
         return image
     }
 
+    /// gated=true 时过并发闸门（JavDB 预览原图）；
+    /// retries 为失败后自动重试次数。
     static func load(_ urlString: String,
+                     maxPixel: CGFloat,
+                     cacheData: Bool = true,
+                     gated: Bool = false,
+                     retries: Int = 0) async -> UIImage? {
+        var attempt = 0
+        while true {
+            let image: UIImage?
+            if gated {
+                await StillLoadGate.shared.acquire()
+                image = await loadOnce(urlString,
+                                       maxPixel: maxPixel,
+                                       cacheData: cacheData)
+                await StillLoadGate.shared.release()
+            } else {
+                image = await loadOnce(urlString,
+                                       maxPixel: maxPixel,
+                                       cacheData: cacheData)
+            }
+            if image != nil || attempt >= retries
+                || Task.isCancelled {
+                return image
+            }
+            attempt += 1
+            try? await Task.sleep(
+                nanoseconds: 600_000_000)
+        }
+    }
+
+    private static func loadOnce(_ urlString: String,
                      maxPixel: CGFloat,
                      cacheData: Bool = true) async -> UIImage? {
         let key = "\(urlString)|\(Int(maxPixel))" as NSString
@@ -1399,8 +1453,13 @@ struct StillImageView: View {
     /// 不无限转圈（JavDB 预览用）。
     var cacheData: Bool = true
     var showFailure: Bool = false
+    /// JavDB 预览：限并发、失败自动重试、点失败图重试。
+    var gated: Bool = false
+    var retries: Int = 0
+    var tapRetry: Bool = false
     @State private var image: UIImage?
     @State private var failed = false
+    @State private var attempt = 0
 
     var body: some View {
         Group {
@@ -1415,18 +1474,25 @@ struct StillImageView: View {
                         .font(.system(size: 13))
                         .foregroundStyle(.orange)
                 }
+                .frame(minHeight: 90)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if tapRetry { attempt += 1 }
+                }
             } else {
                 ZStack {
                     Color.secondary.opacity(0.15)
                     ProgressView()
                 }
+                .frame(minHeight: 90)
             }
         }
-        .task(id: urlString) {
+        .task(id: "\(urlString)|\(attempt)") {
             failed = false
             image = await StillImageLoader.load(
                 urlString, maxPixel: maxPixel,
-                cacheData: cacheData)
+                cacheData: cacheData,
+                gated: gated, retries: retries)
             if image == nil { failed = true }
         }
     }
@@ -1970,13 +2036,18 @@ struct JavDBStillPreviewView: View {
                     ], spacing: 10) {
                         ForEach(Array(preview.items.enumerated()),
                                 id: \.offset) { index, item in
+                            // 预览直接加载原图：小图图床被挡，
+                            // 原图图床通。按原图比例完整显示，
+                            // 不裁切，格子不整齐没事。
+                            // 加载过的原图进内存缓存，保存复用。
                             StillImageView(
-                                urlString: item.thumb,
-                                maxPixel: 480,
-                                cacheData: item.thumb == item.large,
-                                showFailure: true)
-                                .aspectRatio(3.0 / 2.0,
-                                             contentMode: .fit)
+                                urlString: item.large,
+                                maxPixel: 720,
+                                cacheData: true,
+                                showFailure: true,
+                                gated: true,
+                                retries: 1,
+                                tapRetry: true)
                                 .background(Color.secondary
                                     .opacity(0.12))
                                 .clipShape(RoundedRectangle(
