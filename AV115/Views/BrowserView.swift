@@ -233,6 +233,24 @@ struct BrowserView: View {
         // 仍从液态玻璃顶栏/磨砂导入区/Dock 下透过。
         ScrollView {
             VStack(spacing: 0) {
+                if cid == "0" {
+                    NavigationLink {
+                        Pan115AddLinkView()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "link.badge.plus")
+                            Text("115 添加磁力 / ed2k 链接")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    rowDivider
+                }
                 if listAbnormal {
                     abnormalSection
                         .padding(.horizontal, 16)

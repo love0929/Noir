@@ -38,7 +38,7 @@ enum StillHTTP {
     }()
     static let pageSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 8
+        config.timeoutIntervalForRequest = 15
         config.httpMaximumConnectionsPerHost = 8
         return URLSession(configuration: config)
     }()
@@ -115,10 +115,29 @@ enum StillHTTP {
 
     static func fetchHTML(_ urlString: String,
                           referer: String? = nil,
-                          cookie: String? = nil) async -> String? {
+                          cookie: String? = nil,
+                          retries: Int = 1) async -> String? {
+        for attempt in 0...retries {
+            if let html = await fetchHTMLOnce(
+                urlString, referer: referer, cookie: cookie) {
+                return html
+            }
+            if attempt < retries {
+                try? await Task.sleep(
+                    nanoseconds: 1_200_000_000)
+            }
+        }
+        return nil
+    }
+
+    private static func fetchHTMLOnce(
+        _ urlString: String,
+        referer: String? = nil,
+        cookie: String? = nil
+    ) async -> String? {
         guard let url = URL(string: urlString) else { return nil }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 8
+        request.timeoutInterval = 15
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7",
                          forHTTPHeaderField: "Accept-Language")
@@ -200,7 +219,8 @@ enum StillScraper {
                     base: "https://www.avbase.net", code: code) }),
                 ("JavBus", { await pageStills(
                     url: "https://www.javbus.com/\(code)",
-                    base: "https://www.javbus.com", code: code) }),
+                    base: "https://www.javbus.com", code: code,
+                    cookie: "existmag=all") }),
                 ("MGStage页", { await mgstagePageStills(code: code) }),
             ]
         case .amateur:
@@ -214,7 +234,8 @@ enum StillScraper {
                     base: "https://www.avbase.net", code: code) }),
                 ("JavBus", { await pageStills(
                     url: "https://www.javbus.com/\(code)",
-                    base: "https://www.javbus.com", code: code) }),
+                    base: "https://www.javbus.com", code: code,
+                    cookie: "existmag=all") }),
                 ("DMM", { await dmmStills(code: code) }),
                 ("r18.dev", { await r18Stills(code: code) }),
             ]
@@ -226,7 +247,8 @@ enum StillScraper {
                     base: "https://www.avbase.net", code: code) }),
                 ("JavBus", { await pageStills(
                     url: "https://www.javbus.com/\(code)",
-                    base: "https://www.javbus.com", code: code) }),
+                    base: "https://www.javbus.com", code: code,
+                    cookie: "existmag=all") }),
             ]
         case .fc2:
             jobs = [
@@ -271,8 +293,12 @@ enum StillScraper {
             }
             return Result(stills: stills, source: "JavDB手动")
         } catch {
-            return Result(reasons: [
-                "JavDB：\(error.localizedDescription)"])
+            var reason = "JavDB：\(error.localizedDescription)"
+            if reason.contains("网络") || reason.contains("受限")
+                || reason.contains("超时") {
+                reason += "（关VPN不行就开VPN，哪个通哪个）"
+            }
+            return Result(reasons: [reason])
         }
     }
 
@@ -339,7 +365,16 @@ enum StillScraper {
             in: upper).first, g.count > 3 else { return nil }
         let label = ((g[1]) + g[2]).lowercased()
         let number = g[3]
-        let fileCode = "\(label)-\(number)"
+        // 素人厂牌 MGStage 商品番号带数字前缀
+        // （GANA=318GANA、LUXU=259LUXU、MIUM=300MIUM、
+        // SIRO=456SIRO），两种拼法都验，文件名带完整
+        // 番号、错拼 403，不串片。
+        let prefixMap = ["gana": "318", "luxu": "259",
+                         "mium": "300", "siro": "456"]
+        var labelVariants = [label]
+        if let prefix = prefixMap[label] {
+            labelVariants.append(prefix + label)
+        }
         var segments: [String] = []
         if isPrestigeLabel(code) { segments.append("prestige") }
         if label == "siro" || label == "stp" || label == "stn" {
@@ -349,12 +384,18 @@ enum StillScraper {
         for extra in ["prestige", "shirouto", "nanpatv", "mgstage",
                       "realworks", "hmp", "bibian"]
         where !segments.contains(extra) { segments.append(extra) }
+        var combos: [(segment: String, label: String)] = []
+        for variant in labelVariants {
+            for segment in segments {
+                combos.append((segment, variant))
+            }
+        }
         let hits = await withTaskGroup(of: (Int, Bool).self) { group in
-            for (i, segment) in segments.enumerated() {
+            for (i, combo) in combos.enumerated() {
                 group.addTask {
                     let first = "https://image.mgstage.com/images/"
-                        + "\(segment)/\(label)/\(number)/"
-                        + "cap_e_0_\(fileCode).jpg"
+                        + "\(combo.segment)/\(combo.label)/\(number)/"
+                        + "cap_e_0_\(combo.label)-\(number).jpg"
                     return (i, await StillHTTP.imageExists(
                         first, referer: "https://www.mgstage.com/"))
                 }
@@ -364,10 +405,11 @@ enum StillScraper {
             return collected.sorted { $0.0 < $1.0 }
         }
         guard let hit = hits.first(where: { $0.1 }) else { return nil }
-        let segment = segments[hit.0]
+        let combo = combos[hit.0]
         let urls = (0...19).map {
-            "https://image.mgstage.com/images/\(segment)/"
-                + "\(label)/\(number)/cap_e_\($0)_\(fileCode).jpg"
+            "https://image.mgstage.com/images/\(combo.segment)/"
+                + "\(combo.label)/\(number)/"
+                + "cap_e_\($0)_\(combo.label)-\(number).jpg"
         }
         let stills = await verifiedPrefix(
             urls, referer: "https://www.mgstage.com/")
@@ -377,15 +419,28 @@ enum StillScraper {
     private static func mgstagePageStills(
         code: String
     ) async -> [String]? {
-        let url = "https://www.mgstage.com/product/product_detail/"
-            + "\(code)/"
-        guard let html = await StillHTTP.fetchHTML(
-            url, referer: "https://www.mgstage.com/", cookie: "adc=1"),
-              pageContainsCode(html, code: code)
-        else { return nil }
-        return await codeMatchedImages(
-            html: html, base: "https://www.mgstage.com",
-            code: code, mustContain: "cap_e")
+        // GANA 等素人厂牌商品番号带数字前缀，两种都试。
+        let prefixMap = ["GANA": "318", "LUXU": "259",
+                         "MIUM": "300", "SIRO": "456"]
+        var variants = [code]
+        if let parts = FallbackScrapers.standardParts(from: code),
+           let prefix = prefixMap[parts.prefix] {
+            variants.append(prefix + code)
+        }
+        for variant in variants {
+            let url = "https://www.mgstage.com/product/"
+                + "product_detail/\(variant)/"
+            if let html = await StillHTTP.fetchHTML(
+                url, referer: "https://www.mgstage.com/",
+                cookie: "adc=1"),
+               pageContainsCode(html, code: code),
+               let stills = await codeMatchedImages(
+                html: html, base: "https://www.mgstage.com",
+                code: code, mustContain: "cap_e") {
+                return stills
+            }
+        }
+        return nil
     }
 
     /// 片商官网：Prestige 走官网搜索进商品页，其余走
@@ -450,9 +505,10 @@ enum StillScraper {
     /// 通用详情页（AVBase/JavBus）：页面含番号且图片 URL
     /// 带本番号/cid 才收，推荐位其他片的图一律不收。
     private static func pageStills(url: String, base: String,
-                                   code: String) async -> [String]? {
+                                   code: String,
+                                   cookie: String? = nil) async -> [String]? {
         guard let html = await StillHTTP.fetchHTML(
-            url, referer: base + "/"),
+            url, referer: base + "/", cookie: cookie),
               pageContainsCode(html, code: code)
         else { return nil }
         return await codeMatchedImages(
@@ -610,6 +666,12 @@ enum StillScraper {
             if let mustContain, !img.contains(mustContain) { continue }
             // 封面图不算剧照（pl/ps 后缀），只要 jp/cap/sample 类。
             if img.contains("pl.jpg") || img.contains("ps.jpg") {
+                continue
+            }
+            // 缩略小图不要，只留大图（高清）。
+            let lower = img.lowercased()
+            if lower.contains("thumb") || lower.contains("_s.jpg")
+                || lower.contains("small") {
                 continue
             }
             if !candidates.contains(img) { candidates.append(img) }
@@ -1024,18 +1086,23 @@ struct StillAllGridView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(
-                    minimum: 220), spacing: 12)], spacing: 12) {
+                LazyVGrid(columns: [
+                    GridItem(.flexible(), spacing: 12),
+                    GridItem(.flexible(), spacing: 12),
+                    GridItem(.flexible(), spacing: 12),
+                ], spacing: 12) {
                     if trailer != nil {
                         Button { showTrailer = true } label: {
                             ZStack {
                                 if let first = stills.first {
                                     StillImageView(urlString: first)
-                                        .frame(height: 160)
+                                        .aspectRatio(16.0 / 9.0,
+                                                     contentMode: .fit)
                                         .clipped()
                                 } else {
                                     Color.secondary.opacity(0.2)
-                                        .frame(height: 160)
+                                        .aspectRatio(16.0 / 9.0,
+                                                     contentMode: .fit)
                                 }
                                 Image(systemName: "play.circle.fill")
                                     .font(.system(size: 44))
@@ -1049,7 +1116,8 @@ struct StillAllGridView: View {
                             id: \.offset) { index, url in
                         Button { pagerIndex = index } label: {
                             StillImageView(urlString: url)
-                                .frame(height: 160)
+                                .aspectRatio(16.0 / 9.0,
+                                             contentMode: .fit)
                                 .background(Color.secondary.opacity(0.12))
                                 .clipShape(RoundedRectangle(
                                     cornerRadius: 14))
@@ -1080,13 +1148,16 @@ struct StillAllGridView: View {
     }
 }
 
-/// 全屏原图：多大显示多大完整不裁切，左右滑、
-/// 下滑退出、双指放大/拖动。
+/// 全屏原图：多大显示多大完整不裁切。自研分页手势：
+/// 左右滑换图、下滑退出（TabView 分页会被拖动手势抢，
+/// 故不用）；放大时分页手势停用，拖动只移图。
 struct StillPagerView: View {
     @Environment(\.dismiss) private var dismiss
     let stills: [String]
     @State private var index: Int
-    @State private var dragOffset: CGFloat = 0
+    @State private var dragX: CGFloat = 0
+    @State private var dragY: CGFloat = 0
+    @State private var zoomed = false
 
     init(stills: [String], startIndex: Int) {
         self.stills = stills
@@ -1094,52 +1165,80 @@ struct StillPagerView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            TabView(selection: $index) {
-                ForEach(Array(stills.enumerated()),
-                        id: \.offset) { i, url in
-                    ZoomableStillView(urlString: url)
-                        .tag(i)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .offset(y: dragOffset)
-            .gesture(
-                DragGesture(minimumDistance: 24)
-                    .onChanged { value in
-                        if value.translation.height > 0,
-                           abs(value.translation.height)
-                            > abs(value.translation.width) * 1.5 {
-                            dragOffset = value.translation.height
-                        }
+        GeometryReader { geo in
+            ZStack {
+                Color.black
+                    .opacity(1 - min(abs(dragY) / 500, 0.6))
+                    .ignoresSafeArea()
+                HStack(spacing: 0) {
+                    ForEach(Array(stills.enumerated()),
+                            id: \.offset) { _, url in
+                        ZoomableStillView(urlString: url,
+                                          zoomed: $zoomed)
+                            .frame(width: geo.size.width,
+                                   height: geo.size.height)
                     }
-                    .onEnded { value in
-                        if value.translation.height > 110 {
+                }
+                .frame(width: geo.size.width,
+                       alignment: .leading)
+                .offset(x: -CGFloat(index) * geo.size.width + dragX,
+                        y: dragY)
+                .gesture(pagerGesture(width: geo.size.width))
+                VStack {
+                    HStack {
+                        Button {
                             dismiss()
-                        } else {
-                            withAnimation { dragOffset = 0 }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 30))
+                                .foregroundStyle(.white.opacity(0.85))
                         }
-                    })
-            VStack {
-                HStack {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 30))
-                            .foregroundStyle(.white.opacity(0.85))
+                        Spacer()
+                        Text("\(index + 1) / \(stills.count)")
+                            .foregroundStyle(.white)
                     }
+                    .padding()
                     Spacer()
-                    Text("\(index + 1) / \(stills.count)")
-                        .foregroundStyle(.white)
                 }
-                .padding()
-                Spacer()
             }
         }
         .onAppear { preload(around: index) }
         .onChange(of: index) { preload(around: $0) }
+    }
+
+    private func pagerGesture(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                guard !zoomed else { return }
+                let w = value.translation.width
+                let h = value.translation.height
+                if abs(h) > abs(w) * 1.4 {
+                    // 下滑退出跟手（只向下）。
+                    dragY = max(h, 0)
+                    dragX = 0
+                } else {
+                    dragX = w
+                    dragY = 0
+                }
+            }
+            .onEnded { value in
+                guard !zoomed else { return }
+                let w = value.translation.width
+                let h = value.translation.height
+                if h > 110, abs(h) > abs(w) * 1.4 {
+                    dismiss()
+                    return
+                }
+                withAnimation(.easeOut(duration: 0.22)) {
+                    if w < -60, index < stills.count - 1 {
+                        index += 1
+                    } else if w > 60, index > 0 {
+                        index -= 1
+                    }
+                    dragX = 0
+                    dragY = 0
+                }
+            }
     }
 
     private func preload(around i: Int) {
@@ -1154,6 +1253,7 @@ struct StillPagerView: View {
 
 struct ZoomableStillView: View {
     let urlString: String
+    @Binding var zoomed: Bool
     @State private var scale: CGFloat = 1
     @State private var lastScale: CGFloat = 1
     @State private var offset: CGSize = .zero
@@ -1169,12 +1269,15 @@ struct ZoomableStillView: View {
                     MagnificationGesture()
                         .onChanged { value in
                             scale = min(max(lastScale * value, 1), 5)
+                            zoomed = scale > 1.05
                         }
                         .onEnded { _ in
                             lastScale = scale
+                            zoomed = scale > 1.05
                             if scale <= 1 {
                                 offset = .zero
                                 lastOffset = .zero
+                                zoomed = false
                             }
                         })
                 .simultaneousGesture(
@@ -1193,8 +1296,10 @@ struct ZoomableStillView: View {
                         if scale > 1 {
                             scale = 1; lastScale = 1
                             offset = .zero; lastOffset = .zero
+                            zoomed = false
                         } else {
                             scale = 2.5; lastScale = 2.5
+                            zoomed = true
                         }
                     }
                 }
@@ -1276,6 +1381,104 @@ struct StillMissedListView: View {
                     + list
                 message = "还有 \(failedIDs.count) 部没刮到，原因在下面"
             }
+        }
+    }
+}
+
+// MARK: - 115 磁力/ed2k 离线添加（凌晨版搬回）
+
+enum Pan115Offline {
+    /// 用现有登录 cookie 调 115 离线接口。成功/失败都如实返回。
+    static func addTask(link: String, cookie: String) async -> String {
+        let trimmed = link.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("magnet:")
+                || trimmed.hasPrefix("ed2k://")
+                || trimmed.hasPrefix("http")
+        else { return "链接格式不对，只支持磁力、ed2k 和 http 链接" }
+        guard !cookie.isEmpty else {
+            return "还没登录 115，先登录再添加"
+        }
+        guard let url = URL(string:
+            "https://115.com/web/lixian/?ct=lixian&ac=add_task_url")
+        else { return "接口地址错误" }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        request.setValue("application/x-www-form-urlencoded",
+                         forHTTPHeaderField: "Content-Type")
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        let encoded = trimmed.addingPercentEncoding(
+            withAllowedCharacters: .alphanumerics) ?? trimmed
+        request.httpBody = "url=\(encoded)".data(using: .utf8)
+        do {
+            let (data, response) = try await URLSession.shared
+                .data(for: request)
+            let text = String(data: data, encoding: .utf8) ?? ""
+            if let http = response as? HTTPURLResponse,
+               http.statusCode != 200 {
+                return "115 返回错误（\(http.statusCode)），"
+                    + "可能登录过期或被风控，请在 115 里确认"
+            }
+            if text.contains("\"state\":true")
+                || text.contains("\"state\": true") {
+                let code = CodeExtractor.extract(from: trimmed)
+                return "已同步到 115 离线添加"
+                    + (code.map { "（识别番号 \($0)）" } ?? "")
+            }
+            if text.contains("登录") || text.contains("login") {
+                return "115 登录已过期，重新登录后再试"
+            }
+            return "115 没确认添加成功，返回："
+                + String(text.prefix(120))
+        } catch {
+            return "添加失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+struct Pan115AddLinkView: View {
+    @EnvironmentObject private var store: LibraryStore
+    @State private var link = ""
+    @State private var working = false
+    @State private var message = ""
+    var body: some View {
+        Form {
+            Section("磁力 / ed2k 链接") {
+                TextField("粘贴 magnet: 或 ed2k:// 链接",
+                          text: $link, axis: .vertical)
+                    .lineLimit(3...6)
+                    .autocorrectionDisabled()
+                if let code = CodeExtractor.extract(from: link) {
+                    LabeledContent("识别番号", value: code)
+                }
+            }
+            Section {
+                Button {
+                    submit()
+                } label: {
+                    HStack {
+                        if working { ProgressView() }
+                        Text(working ? "正在同步…" : "同步到 115 离线添加")
+                    }
+                }
+                .disabled(working || link.isEmpty)
+                if !message.isEmpty {
+                    Text(message).font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .navigationTitle("115 添加链接")
+    }
+    private func submit() {
+        working = true
+        message = ""
+        Task { @MainActor in
+            message = await Pan115Offline.addTask(
+                link: link, cookie: store.cookie ?? "")
+            working = false
         }
     }
 }

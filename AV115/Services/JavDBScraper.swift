@@ -44,13 +44,16 @@ struct JavDBScraper {
     /// 手动 JavDB 刮剧照：搜索番号精确匹配进详情，
     /// 只抓剧照区大图，番号核对页面，刮不到抛明确原因。
     func scrapeStills(code: String) async throws -> [String] {
+        // 长等待+重试：开/关 VPN 哪个通哪个，不死磕。
         let searchHTML = try await fetchHTML(
-            path: "/search?q=\(code.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? code)&f=all")
+            path: "/search?q=\(code.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? code)&f=all",
+            timeout: 30, retries: 2)
         guard let detailPath = Self.findDetailPath(
             in: searchHTML, code: code) else {
             throw JavDBError.notFound(code)
         }
-        let detailHTML = try await fetchHTML(path: detailPath)
+        let detailHTML = try await fetchHTML(
+            path: detailPath, timeout: 30, retries: 2)
         return try await Self.parsePreviewStills(
             html: detailHTML, code: code)
     }
@@ -107,7 +110,7 @@ struct JavDBScraper {
         let cover = firstCapture(
             pattern: #"<meta[^>]+property="og:image"[^>]+content="([^"]+)""#,
             in: html)
-        var stills: [String] = []
+        var urls: [String] = []
         for raw in candidates {
             var url = raw.replacingOccurrences(of: "&amp;", with: "&")
             if url.hasPrefix("//") { url = "https:" + url }
@@ -115,13 +118,22 @@ struct JavDBScraper {
             guard url.hasPrefix("http"),
                   !url.contains("now_printing"),
                   url != cover,
-                  !stills.contains(url) else { continue }
-            if await StillHTTP.imageReachable(
-                url, referer: "https://javdb.com/") {
-                stills.append(url)
-            }
-            if stills.count >= 20 { break }
+                  !urls.contains(url) else { continue }
+            urls.append(url)
+            if urls.count >= 20 { break }
         }
+        let flags = await withTaskGroup(of: (Int, Bool).self) { group in
+            for (i, url) in urls.enumerated() {
+                group.addTask {
+                    (i, await StillHTTP.imageReachable(
+                        url, referer: "https://javdb.com/"))
+                }
+            }
+            var collected: [(Int, Bool)] = []
+            for await item in group { collected.append(item) }
+            return collected.sorted { $0.0 < $1.0 }.map { $0.1 }
+        }
+        let stills = zip(urls, flags).filter { $0.1 }.map { $0.0 }
         guard !stills.isEmpty else {
             throw JavDBError.parseFailed(
                 "剧照区图片全部打不开（图床拦截或已失效）")
@@ -131,11 +143,39 @@ struct JavDBScraper {
 
     // MARK: - 请求
 
-    private func fetchHTML(path: String) async throws -> String {
+    private func fetchHTML(path: String,
+                           timeout: TimeInterval = 10,
+                           retries: Int = 0) async throws -> String {
+        var lastError: Error = JavDBError.network("请求失败")
+        for attempt in 0...retries {
+            do {
+                return try await fetchHTMLOnce(
+                    path: path, timeout: timeout)
+            } catch let error as JavDBError {
+                lastError = error
+                // 只重试网络/受限（超时、403、429、登录跳转），
+                // 解析失败重试也没用。
+                switch error {
+                case .network, .blocked:
+                    if attempt < retries {
+                        try? await Task.sleep(nanoseconds:
+                            UInt64(attempt + 1) * 1_500_000_000)
+                        continue
+                    }
+                default:
+                    throw error
+                }
+            }
+        }
+        throw lastError
+    }
+
+    private func fetchHTMLOnce(path: String,
+                               timeout: TimeInterval) async throws -> String {
         guard let url = URL(string: Self.baseURL + path) else {
             throw JavDBError.parseFailed("URL 无效：\(path)")
         }
-        var request = URLRequest(url: url, timeoutInterval: 10)
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
         request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")

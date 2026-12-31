@@ -541,16 +541,29 @@ struct PosterCell: View, Equatable {
                     }
                 }
                 .overlay(alignment: .topLeading) {
-                    if entry.hasSubtitles {
-                        Text("字幕")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(
-                                Color.black.opacity(0.55)))
-                            .padding(6)
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let stillCount = entry.metadata?
+                            .stillURLs?.count, stillCount > 0 {
+                            Text("剧照 \(stillCount)")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(
+                                    Color(red: 0.04, green: 0.52,
+                                          blue: 1.0)))
+                        }
+                        if entry.hasSubtitles {
+                            Text("字幕")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(
+                                    Color.orange))
+                        }
                     }
+                    .padding(6)
                 }
                 .overlay(alignment: .bottom) {
                     if let fraction = progress?.fraction {
@@ -1394,6 +1407,9 @@ struct EntryGridView: View {
                     let ids = selectedCodes
                     store.scrapeStills(entryIDs: ids,
                                        manualJavDB: false) { missed in
+                        withAnimation(AppAnimation.standard) {
+                            exitSelection()
+                        }
                         if !missed.isEmpty {
                             stillMissed = missed
                             showStillMissed = true
@@ -1407,6 +1423,9 @@ struct EntryGridView: View {
                     let ids = selectedCodes
                     store.scrapeStills(entryIDs: ids,
                                        manualJavDB: true) { missed in
+                        withAnimation(AppAnimation.standard) {
+                            exitSelection()
+                        }
                         if !missed.isEmpty {
                             stillMissed = missed
                             showStillMissed = true
