@@ -1388,7 +1388,16 @@ enum StillImageLoader {
                 return .failure(.http(http.statusCode))
             }
             guard !data.isEmpty else { return .failure(.empty) }
-            return .success(data)
+            // JavDB CDN 图片是 XOR 包装数据，必须先解包
+            // 才是明文图；此前预览没解包整批解码失败，
+            // 保存经 CoverCache.store 解包所以能显示。
+            // 明文图（DMM/MGStage 等）原样返回；假数据
+            // 魔数校验不过直接报解码失败，不进缓存。
+            guard let plain = CoverCache
+                .decodeImagePayload(data) else {
+                return .failure(.decode)
+            }
+            return .success(plain)
         } catch let error as URLError
             where error.code == .timedOut {
             return .failure(.timeout)
