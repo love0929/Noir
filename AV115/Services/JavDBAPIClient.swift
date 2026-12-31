@@ -193,7 +193,8 @@ actor JavDBAPIClient {
     /// 手动 JavDB 刮剧照：走 API 搜索+详情（带登录 token，
     /// 与元数据刮削同一条路），详情里递归收集剧照大图，
     /// 排除封面/头像。番号二次校验，不串片。
-    func scrapeStills(code: String) async throws -> [String] {
+    func scrapeStills(code: String) async throws
+        -> [(large: String, thumb: String)] {
         var lastNotFound: Error?
         for variant in Self.codeVariants(code) {
             let movies = try await searchMovies(keyword: variant)
@@ -210,7 +211,7 @@ actor JavDBAPIClient {
                 throw JavDBAPIError.mismatch(
                     "目标番号 \(code)，详情番号 \(detailNumber)")
             }
-            let stills = Self.extractStillURLs(fields: fields)
+            let stills = Self.extractStillPairs(fields: fields)
             if stills.isEmpty {
                 throw JavDBAPIError.server(
                     "API 详情里没有剧照（可能需 VIP 或该片无预览图）")
@@ -220,14 +221,15 @@ actor JavDBAPIClient {
         throw lastNotFound ?? JavDBAPIError.notFound(code)
     }
 
-    /// 详情字段递归收集图片 URL：优先剧照类键名
-    /// （preview/sample/screenshot/still），排除封面与头像键。
-    static func extractStillURLs(fields: [String: Any]) -> [String] {
+    /// 详情字段递归收集剧照成对 URL：大图存本地高清，
+    /// 小图（thumb_url）给预览快速显示。排除封面与头像键。
+    static func extractStillPairs(fields: [String: Any])
+        -> [(large: String, thumb: String)] {
         let coverKeys: Set<String> = [
-            "cover_url", "cover", "thumb_url", "thumbnail_url",
-            "avatar_url", "avatar", "image_url"]
-        var preferred: [String] = []
-        var others: [String] = []
+            "cover_url", "cover", "thumbnail_url",
+            "avatar_url", "avatar"]
+        var preferred: [(large: String, thumb: String)] = []
+        var others: [(large: String, thumb: String)] = []
         func isImageURL(_ value: String) -> Bool {
             let lower = value.lowercased()
             return lower.hasPrefix("http")
@@ -235,38 +237,73 @@ actor JavDBAPIClient {
                     || lower.contains(".png")
                     || lower.contains(".webp"))
         }
+        func imageURL(_ value: Any?) -> String? {
+            guard let string = value as? String,
+                  isImageURL(string) else { return nil }
+            return normalizedImageURL(string)
+        }
+        /// 只有大图链接时试派生小图；派生不出就原图兜底
+        /// （预览有失败态和超时，不无限转圈）。
+        func deriveThumb(_ large: String) -> String {
+            for (from, to) in [("/large/", "/thumb/"),
+                               ("_large.", "_thumb."),
+                               ("-large.", "-thumb."),
+                               ("/samples/", "/thumbs/")] {
+                if large.contains(from) {
+                    return large.replacingOccurrences(
+                        of: from, with: to)
+                }
+            }
+            return large
+        }
+        func append(_ pair: (large: String, thumb: String),
+                    stillKey: Bool) {
+            if stillKey {
+                if !preferred.contains(where: { $0.large == pair.large }) {
+                    preferred.append(pair)
+                }
+            } else if !others.contains(where: { $0.large == pair.large }) {
+                others.append(pair)
+            }
+        }
         func walk(_ value: Any, key: String) {
             let lowerKey = key.lowercased()
             if coverKeys.contains(lowerKey)
                 || lowerKey.contains("avatar")
                 || lowerKey.contains("actor") { return }
+            let stillKey = lowerKey.contains("preview")
+                || lowerKey.contains("sample")
+                || lowerKey.contains("screenshot")
+                || lowerKey.contains("still")
+                || lowerKey.contains("gallery")
             switch value {
             case let string as String:
-                guard isImageURL(string),
-                      let url = normalizedImageURL(string)
-                else { return }
-                let stillKey = lowerKey.contains("preview")
-                    || lowerKey.contains("sample")
-                    || lowerKey.contains("screenshot")
-                    || lowerKey.contains("still")
-                    || lowerKey.contains("gallery")
-                if stillKey {
-                    if !preferred.contains(url) {
-                        preferred.append(url)
-                    }
-                } else if !others.contains(url) {
-                    others.append(url)
-                }
+                // thumb_url 单独出现不算剧照大图，避免把
+                // 小图当原图存；成对对象里在下面处理。
+                guard lowerKey != "thumb_url",
+                      let url = imageURL(string) else { return }
+                append((url, deriveThumb(url)), stillKey: stillKey)
             case let array as [Any]:
                 for item in array { walk(item, key: key) }
             case let dict as [String: Any]:
-                // 剧照对象优先取大图键。
-                for bigKey in ["large_url", "large", "url", "src",
-                               "href", "image_url", "thumb_url"] {
-                    if let v = dict[bigKey] {
-                        walk(v, key: key)
-                        return
-                    }
+                // 剧照对象：large 与 thumb 成对保留，
+                // 预览用 thumb、保存用 large。
+                let large = ["large_url", "large", "url", "src",
+                             "href", "image_url"]
+                    .compactMap { imageURL(dict[$0]) }.first
+                let thumb = ["thumb_url", "thumb", "thumbnail_url",
+                             "small_url", "small"]
+                    .compactMap { imageURL(dict[$0]) }.first
+                if let large {
+                    append((large, thumb ?? deriveThumb(large)),
+                           stillKey: stillKey)
+                    return
+                }
+                if let thumb, stillKey {
+                    // 只有小图：预览能看，保存也只能存它，
+                    // 不瞎编大图链接。
+                    append((thumb, thumb), stillKey: true)
+                    return
                 }
                 for (k, v) in dict { walk(v, key: k) }
             default:
@@ -286,13 +323,16 @@ actor JavDBAPIClient {
             if !value.isEmpty, !result.contains(value) { result.append(value) }
         }
         add(upper)
+        add(upper.lowercased())
         let alnum = upper.filter { $0.isLetter || $0.isNumber }
         add(alnum)
+        add(alnum.lowercased())
         // ABC123 -> ABC-123；FC2PPV1234567 这类多段番号不强行补。
         if let match = alnum.range(of: #"^([A-Z]+)([0-9]+)$"#, options: .regularExpression) {
             let letters = alnum[match].prefix(while: { $0.isLetter })
             let digits = alnum[match].dropFirst(letters.count)
             add("\(letters)-\(digits)")
+            add("\(letters.lowercased())-\(digits)")
         }
         return result
     }

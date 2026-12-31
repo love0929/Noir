@@ -19,9 +19,15 @@ struct StillMiss: Identifiable, Hashable {
 /// 手动 JavDB 刮到的剧照预览：确认保存前不下载、不入库，
 /// 串了点「不要」一张不存。
 struct JavDBStillPreview: Identifiable {
+    struct Item: Hashable {
+        let large: String
+        let thumb: String
+    }
     let entryID: String
     let code: String
-    let urls: [String]
+    /// 大图/小图成对：预览看小图，保存下大图。
+    let items: [Item]
+    var urls: [String] { items.map { $0.large } }
     /// 批量手动时预览页多一个「停止批量」按钮。
     var isBatch: Bool = false
     var id: String { entryID }
@@ -217,6 +223,9 @@ enum StillHTTP {
 enum StillScraper {
     struct Result {
         var stills: [String] = []
+        /// 与 stills 对齐的预览小图（JavDB 手动用，
+        /// 没有小图时与大图相同）。
+        var thumbs: [String] = []
         var source: String?
         var trailer: String?
         var reasons: [String] = []
@@ -333,47 +342,74 @@ enum StillScraper {
     }
 
     /// 手动 JavDB：只抓详情页剧照区，番号核对页面，
-    /// 刮不到把原因原样报出来。
+    /// 刮不到把原因分类标明（网络/VPN、登录过期、
+    /// 真没有、未知），不瞎归因。
     static func manualJavDB(code: String) async -> Result {
+        func result(
+            _ pairs: [(large: String, thumb: String)]
+        ) -> Result {
+            Result(stills: pairs.map { $0.large },
+                   thumbs: pairs.map { $0.thumb },
+                   source: "JavDB手动")
+        }
         // 先走 App API（与元数据刮削同一条已通的路，
         // 带用户登录 token）；网页版被地区/登录挡时兜底。
+        var apiReason: String?
         do {
-            let stills = try await JavDBAPIClient.shared
+            let pairs = try await JavDBAPIClient.shared
                 .scrapeStills(code: code)
-            if !stills.isEmpty {
-                return Result(stills: stills, source: "JavDB手动")
-            }
+            if !pairs.isEmpty { return result(pairs) }
+            apiReason = "JavDB 没有这部"
         } catch {
-            // API 失败落到网页版，原因以网页版为准合并报告。
-            let apiReason = error.localizedDescription
-            do {
-                let stills = try await JavDBScraper()
-                    .scrapeStills(code: code)
-                if !stills.isEmpty {
-                    return Result(stills: stills,
-                                  source: "JavDB手动")
-                }
-            } catch {
+            apiReason = javDBReason(error)
+        }
+        do {
+            let pairs = try await JavDBScraper()
+                .scrapeStills(code: code)
+            if !pairs.isEmpty { return result(pairs) }
+            return Result(reasons: [
+                apiReason ?? "JavDB 没有这部"])
+        } catch {
+            let webReason = javDBReason(error)
+            if let apiReason, apiReason != webReason {
                 return Result(reasons: [
-                    "JavDB API：\(apiReason)；网页：\(error.localizedDescription)（关VPN不行就开VPN，哪个通哪个）"])
+                    "\(apiReason)；网页：\(webReason)"])
             }
-            return Result(reasons: ["JavDB API：\(apiReason)"])
+            return Result(reasons: [webReason])
         }
-        do {
-            let stills = try await JavDBScraper()
-                .scrapeStills(code: code)
-            guard !stills.isEmpty else {
-                return Result(reasons: ["JavDB详情页没有剧照"])
+    }
+
+    /// JavDB 失败原因分类：网络类明确提醒 VPN，
+    /// 登录过期、真没有、未知各说各的。
+    private static func javDBReason(_ error: Error) -> String {
+        let vpn = "网络被挡，可能和 VPN 有关，"
+            + "试试开关 VPN 或换节点再刮"
+        if let api = error as? JavDBAPIError {
+            switch api {
+            case .network, .blocked:
+                return vpn
+            case .loginRequired:
+                return "JavDB 登录过期，重新登录后再刮"
+            case .notFound:
+                return "JavDB 没有这部"
+            case .mismatch, .signatureRejected, .server:
+                return "未知原因：\(api.localizedDescription)"
             }
-            return Result(stills: stills, source: "JavDB手动")
-        } catch {
-            var reason = "JavDB：\(error.localizedDescription)"
-            if reason.contains("网络") || reason.contains("受限")
-                || reason.contains("超时") {
-                reason += "（关VPN不行就开VPN，哪个通哪个）"
-            }
-            return Result(reasons: [reason])
         }
+        if let web = error as? JavDBError {
+            switch web {
+            case .network, .blocked:
+                return vpn
+            case .notFound:
+                return "JavDB 没有这部"
+            case .parseFailed(let detail):
+                if detail.contains("没有剧照") {
+                    return "JavDB 详情页没有剧照"
+                }
+                return "未知原因：\(web.localizedDescription)"
+            }
+        }
+        return "未知原因：\(error.localizedDescription)"
     }
 
     // MARK: 直链渠道
@@ -459,9 +495,19 @@ enum StillScraper {
             labelVariants.append(prefix + label)
             labelVariants.append(prefix + label.uppercased())
         }
+        // 代码本身带数字前缀时也试裸厂牌名：
+        // 456SIRO-1234 实测 shirouto/siro 才通，
+        // 带前缀的 label 反而 403。文件名带完整番号
+        // 核对，错拼 403 不串片。
+        let bareLabel = label.drop(while: { $0.isNumber })
+        if !bareLabel.isEmpty, bareLabel.count != label.count {
+            labelVariants.append(String(bareLabel))
+            labelVariants.append(String(bareLabel).uppercased())
+        }
         var segments: [String] = []
         if isPrestigeLabel(code) { segments.append("prestige") }
-        if label == "siro" || label == "stp" || label == "stn" {
+        if ["siro", "stp", "stn"].contains(label)
+            || ["siro", "stp", "stn"].contains(String(bareLabel)) {
             segments.append("shirouto")
         }
         if label.hasSuffix("gana") { segments.append("nanpatv") }
@@ -918,10 +964,16 @@ extension LibraryStore {
                     continue
                 }
                 let decision = await awaitJavDBStillPreview(
-                    JavDBStillPreview(entryID: id,
-                                      code: entry.code,
-                                      urls: result.stills,
-                                      isBatch: ids.count > 1))
+                    JavDBStillPreview(
+                        entryID: id,
+                        code: entry.code,
+                        items: zip(result.stills,
+                                   result.thumbs.isEmpty
+                                       ? result.stills
+                                       : result.thumbs)
+                            .map { JavDBStillPreview.Item(
+                                large: $0.0, thumb: $0.1) },
+                        isBatch: ids.count > 1))
                 if decision == .stopBatch {
                     stopped = true
                     break
@@ -1212,7 +1264,9 @@ enum StillLocalStore {
     private static func referer(for url: String) -> String {
         if url.contains("dmm.co.jp") { return "https://www.dmm.co.jp/" }
         if url.contains("mgstage.com") { return "https://www.mgstage.com/" }
-        if url.contains("javdb") { return "https://javdb.com/" }
+        if url.contains("javdb") || url.contains("jdbstatic") {
+            return "https://javdb.com/"
+        }
         if url.contains("javbus") { return "https://www.javbus.com/" }
         return "https://www.google.com/"
     }
@@ -1263,7 +1317,8 @@ enum StillImageLoader {
     }
 
     static func load(_ urlString: String,
-                     maxPixel: CGFloat) async -> UIImage? {
+                     maxPixel: CGFloat,
+                     cacheData: Bool = true) async -> UIImage? {
         let key = "\(urlString)|\(Int(maxPixel))" as NSString
         if let hit = cache.object(forKey: key) { return hit }
         // 本地剧照引用：直接读文件，不走网络。
@@ -1290,9 +1345,22 @@ enum StillImageLoader {
         }
         guard let url = URL(string: urlString) else { return nil }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 15
+        request.timeoutInterval = 12
         request.setValue(StillHTTP.userAgent,
                          forHTTPHeaderField: "User-Agent")
+        // JavDB 图床没 Referer 会 403，预览全转圈；
+        // 带上来源站 Referer 再请求。
+        if urlString.contains("javdb")
+            || urlString.contains("jdbstatic") {
+            request.setValue("https://javdb.com/",
+                             forHTTPHeaderField: "Referer")
+        } else if urlString.contains("dmm.co.jp") {
+            request.setValue("https://www.dmm.co.jp/",
+                             forHTTPHeaderField: "Referer")
+        } else if urlString.contains("mgstage.com") {
+            request.setValue("https://www.mgstage.com/",
+                             forHTTPHeaderField: "Referer")
+        }
         guard let (data, response) = try? await URLSession.shared
             .data(for: request),
               let http = response as? HTTPURLResponse,
@@ -1300,9 +1368,13 @@ enum StillImageLoader {
               let source = CGImageSourceCreateWithData(
                 data as CFData, nil)
         else { return nil }
-        dataCache.setObject(data as NSData,
-                            forKey: urlString as NSString,
-                            cost: data.count)
+        // 预览小图数据不进原图缓存，防止保存时把
+        // 小图当原图存；只有原图加载才缓存复用。
+        if cacheData {
+            dataCache.setObject(data as NSData,
+                                forKey: urlString as NSString,
+                                cost: data.count)
+        }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -1323,7 +1395,12 @@ enum StillImageLoader {
 struct StillImageView: View {
     let urlString: String
     var maxPixel: CGFloat = 1400
+    /// 预览小图加载不缓存原图数据；失败显示文字
+    /// 不无限转圈（JavDB 预览用）。
+    var cacheData: Bool = true
+    var showFailure: Bool = false
     @State private var image: UIImage?
+    @State private var failed = false
 
     var body: some View {
         Group {
@@ -1331,6 +1408,13 @@ struct StillImageView: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
+            } else if failed, showFailure {
+                ZStack {
+                    Color.secondary.opacity(0.15)
+                    Text("加载失败")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.orange)
+                }
             } else {
                 ZStack {
                     Color.secondary.opacity(0.15)
@@ -1339,8 +1423,11 @@ struct StillImageView: View {
             }
         }
         .task(id: urlString) {
+            failed = false
             image = await StillImageLoader.load(
-                urlString, maxPixel: maxPixel)
+                urlString, maxPixel: maxPixel,
+                cacheData: cacheData)
+            if image == nil { failed = true }
         }
     }
 }
@@ -1869,7 +1956,7 @@ struct JavDBStillPreviewView: View {
                     Text("\(preview.code) · 来源 JavDB")
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
-                    Text("刮到 \(preview.urls.count) 张剧照")
+                    Text("刮到 \(preview.items.count) 张剧照")
                         .font(.system(size: 22, weight: .bold))
                     Text("先看对不对，确认了才保存，串了就不要")
                         .font(.system(size: 13))
@@ -1881,10 +1968,13 @@ struct JavDBStillPreviewView: View {
                         GridItem(.flexible(), spacing: 10),
                         GridItem(.flexible(), spacing: 10),
                     ], spacing: 10) {
-                        ForEach(Array(preview.urls.enumerated()),
-                                id: \.offset) { index, url in
-                            StillImageView(urlString: url,
-                                           maxPixel: 800)
+                        ForEach(Array(preview.items.enumerated()),
+                                id: \.offset) { index, item in
+                            StillImageView(
+                                urlString: item.thumb,
+                                maxPixel: 480,
+                                cacheData: item.thumb == item.large,
+                                showFailure: true)
                                 .aspectRatio(3.0 / 2.0,
                                              contentMode: .fit)
                                 .background(Color.secondary

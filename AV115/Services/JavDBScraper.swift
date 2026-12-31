@@ -43,13 +43,16 @@ struct JavDBScraper {
 
     /// 手动 JavDB 刮剧照：搜索番号精确匹配进详情，
     /// 只抓剧照区大图，番号核对页面，刮不到抛明确原因。
-    func scrapeStills(code: String) async throws -> [String] {
+    func scrapeStills(code: String) async throws
+        -> [(large: String, thumb: String)] {
         // 长等待+重试：开/关 VPN 哪个通哪个，不死磕。
         // 搜索多拼法宽松匹配：带横杠/去横杠/小写都试，
         // 任一拼法找到番号对上的详情就用。
         let queries = [code,
                        code.replacingOccurrences(of: "-", with: ""),
                        code.lowercased(),
+                       code.replacingOccurrences(of: "-", with: "")
+                           .lowercased(),
                        code.replacingOccurrences(of: "-", with: " ")]
         var detailPath: String?
         var lastError: Error?
@@ -75,7 +78,7 @@ struct JavDBScraper {
 
     static func parsePreviewStills(
         html: String, code: String
-    ) async throws -> [String] {
+    ) async throws -> [(large: String, thumb: String)] {
         let panelCode = firstCapture(
             pattern: #"<strong>\s*(?:番號|番号|識別碼|识别码)[:：]?\s*</strong>\s*<span[^>]*>(.*?)</span>"#,
             in: html, options: [.dotMatchesLineSeparators])
@@ -107,37 +110,53 @@ struct JavDBScraper {
                 break
             }
         }
-        let anchors = regexMatches(
-            pattern: #"<a[^>]+class="[^"]*tile-item[^"]*"[^>]*>"#,
-            in: segment, options: [.caseInsensitive])
-        var candidates: [String] = []
-        for anchor in anchors where !anchor.isEmpty {
-            if let href = firstCapture(
-                pattern: #"href="([^"]+)""#, in: anchor[0]) {
-                candidates.append(href)
-            }
-        }
-        if candidates.isEmpty {
-            candidates = regexMatches(
-                pattern: #"<img[^>]+(?:src|data-src)="([^"]+)""#,
-                in: segment, options: [.caseInsensitive])
-                .compactMap { $0.count > 1 ? $0[1] : nil }
+        // tile-item 锚点 href 是大图、里面 img src 是小图，
+        // 成对保留：预览用小图快显，保存下大图。
+        func absoluteURL(_ raw: String) -> String? {
+            var url = raw.replacingOccurrences(of: "&amp;", with: "&")
+            if url.hasPrefix("//") { url = "https:" + url }
+            if url.hasPrefix("/") { url = baseURL + url }
+            return url.hasPrefix("http") ? url : nil
         }
         let cover = firstCapture(
             pattern: #"<meta[^>]+property="og:image"[^>]+content="([^"]+)""#,
             in: html)
-        var urls: [String] = []
-        for raw in candidates {
-            var url = raw.replacingOccurrences(of: "&amp;", with: "&")
-            if url.hasPrefix("//") { url = "https:" + url }
-            if url.hasPrefix("/") { url = baseURL + url }
-            guard url.hasPrefix("http"),
-                  !url.contains("now_printing"),
-                  url != cover,
-                  !urls.contains(url) else { continue }
-            urls.append(url)
-            if urls.count >= 20 { break }
+        var pairs: [(large: String, thumb: String)] = []
+        let anchorBlocks = regexMatches(
+            pattern: #"<a[^>]+class="[^"]*tile-item[^"]*"[^>]*>.*?</a>"#,
+            in: segment,
+            options: [.caseInsensitive, .dotMatchesLineSeparators])
+        for block in anchorBlocks where !block.isEmpty {
+            guard let href = firstCapture(
+                    pattern: #"href="([^"]+)""#, in: block[0]),
+                  let large = absoluteURL(href),
+                  !large.contains("now_printing"),
+                  large != cover,
+                  !pairs.contains(where: { $0.large == large })
+            else { continue }
+            let thumbRaw = firstCapture(
+                pattern: #"<img[^>]+(?:src|data-src)="([^"]+)""#,
+                in: block[0])
+            let thumb = thumbRaw.flatMap(absoluteURL) ?? large
+            pairs.append((large, thumb))
+            if pairs.count >= 20 { break }
         }
+        if pairs.isEmpty {
+            let imgs = regexMatches(
+                pattern: #"<img[^>]+(?:src|data-src)="([^"]+)""#,
+                in: segment, options: [.caseInsensitive])
+                .compactMap { $0.count > 1 ? $0[1] : nil }
+            for raw in imgs {
+                guard let url = absoluteURL(raw),
+                      !url.contains("now_printing"),
+                      url != cover,
+                      !pairs.contains(where: { $0.large == url })
+                else { continue }
+                pairs.append((url, url))
+                if pairs.count >= 20 { break }
+            }
+        }
+        let urls = pairs.map { $0.large }
         let flags = await withTaskGroup(of: (Int, Bool).self) { group in
             for (i, url) in urls.enumerated() {
                 group.addTask {
@@ -149,7 +168,7 @@ struct JavDBScraper {
             for await item in group { collected.append(item) }
             return collected.sorted { $0.0 < $1.0 }.map { $0.1 }
         }
-        let stills = zip(urls, flags).filter { $0.1 }.map { $0.0 }
+        let stills = zip(pairs, flags).filter { $0.1 }.map { $0.0 }
         guard !stills.isEmpty else {
             throw JavDBError.parseFailed(
                 "剧照区图片全部打不开（图床拦截或已失效）")
