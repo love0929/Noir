@@ -203,6 +203,12 @@ struct MovieMetadata: Codable, Hashable {
     /// （见 LibraryStore.syncLeadActressAvatars），启动不偷跑、
     /// 不整部重刮，其余元数据不动。
     var actressInfoVersion: Int? = nil
+    /// 2.8.3 预告片/剧照：只存番号核对过的真图 URL，
+    /// 刮不到为 nil 空着，绝不存占位图/串片图。
+    /// Optional 兼容旧缓存与旧备份包解码。
+    var stillURLs: [String]? = nil
+    var trailerURL: String? = nil
+    var stillSource: String? = nil
 
     /// 文件名兜底条目的来源标记：导入后刮削不到时标题直接用
     /// 视频文件名、封面用 115 生成图（无则占位），条目正常进

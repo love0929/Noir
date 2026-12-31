@@ -335,6 +335,7 @@ struct DetailView: View {
         VStack(alignment: .leading, spacing: 22) {
             metaSection
             playSection
+            TrailerStillsSection(entry: current)
             if let metadata = current.metadata {
                 infoSection(metadata)
                 relatedActressesSection(metadata)

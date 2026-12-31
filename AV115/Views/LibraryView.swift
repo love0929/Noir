@@ -877,6 +877,8 @@ struct EntryGridView: View {
     @State private var showDeleteConfirm = false
     @State private var singleDeleteCode: String?
     @State private var showMovePicker = false
+    @State private var stillMissed: [StillMiss] = []
+    @State private var showStillMissed = false
     /// 演员归类来源令牌：完成通知凭它认领本页。
     @State private var classifyToken = UUID()
     @State private var showCreateFolder = false
@@ -1117,6 +1119,9 @@ struct EntryGridView: View {
                    value: displayed.map { $0.id })
         .animation(AppAnimation.standard,
                    value: currentSortOrder)
+        .sheet(isPresented: $showStillMissed) {
+            StillMissedListView(missed: stillMissed)
+        }
         .confirmationDialog(
             "删除所选 \(selectedCodes.count) 部影片？",
             isPresented: $showDeleteConfirm,
@@ -1380,6 +1385,33 @@ struct EntryGridView: View {
                     disabled: selectedCodes.isEmpty || !canDelete,
                     destructive: true) {
                     showDeleteConfirm = true
+                }
+            }
+            HStack(spacing: 8) {
+                selectionPillButton(
+                    title: "刮剧照", systemImage: "photo.on.rectangle",
+                    disabled: selectedCodes.isEmpty || store.isScraping) {
+                    let ids = selectedCodes
+                    store.scrapeStills(entryIDs: ids,
+                                       manualJavDB: false) { missed in
+                        if !missed.isEmpty {
+                            stillMissed = missed
+                            showStillMissed = true
+                        }
+                    }
+                }
+                selectionPillButton(
+                    title: "JavDB手动刮剧照",
+                    systemImage: "hand.tap",
+                    disabled: selectedCodes.isEmpty || store.isScraping) {
+                    let ids = selectedCodes
+                    store.scrapeStills(entryIDs: ids,
+                                       manualJavDB: true) { missed in
+                        if !missed.isEmpty {
+                            stillMissed = missed
+                            showStillMissed = true
+                        }
+                    }
                 }
             }
         }
