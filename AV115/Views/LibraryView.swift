@@ -1121,6 +1121,8 @@ struct EntryGridView: View {
         .overlay(alignment: .bottom) {
             if isSelecting {
                 selectionBar(displayed)
+                    .transition(.move(edge: .bottom)
+                        .combined(with: .opacity))
             }
         }
         .background(AppTheme.background.ignoresSafeArea())
@@ -1405,11 +1407,11 @@ struct EntryGridView: View {
                     title: "刮剧照", systemImage: "photo.on.rectangle",
                     disabled: selectedCodes.isEmpty || store.isScraping) {
                     let ids = selectedCodes
+                    withAnimation(AppAnimation.standard) {
+                        exitSelection()
+                    }
                     store.scrapeStills(entryIDs: ids,
                                        manualJavDB: false) { missed in
-                        withAnimation(AppAnimation.standard) {
-                            exitSelection()
-                        }
                         if !missed.isEmpty {
                             stillMissed = missed
                             showStillMissed = true
@@ -1421,11 +1423,11 @@ struct EntryGridView: View {
                     systemImage: "hand.tap",
                     disabled: selectedCodes.isEmpty || store.isScraping) {
                     let ids = selectedCodes
+                    withAnimation(AppAnimation.standard) {
+                        exitSelection()
+                    }
                     store.scrapeStills(entryIDs: ids,
                                        manualJavDB: true) { missed in
-                        withAnimation(AppAnimation.standard) {
-                            exitSelection()
-                        }
                         if !missed.isEmpty {
                             stillMissed = missed
                             showStillMissed = true

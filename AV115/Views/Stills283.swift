@@ -64,11 +64,19 @@ enum StillHTTP {
             .data(for: request),
               let http = response as? HTTPURLResponse
         else { return false }
-        if http.statusCode == 405 || http.statusCode == 403 {
-            return await imageReachable(urlString, referer: referer)
+        // 放宽验图：HEAD 被拒/类型写得怪都不误杀，
+        // 一律 GET 首段再判；只拒占位图与 HTML。
+        if http.statusCode == 200 {
+            let type = http.value(
+                forHTTPHeaderField: "Content-Type") ?? ""
+            if type.contains("image") { return true }
         }
-        let type = http.value(forHTTPHeaderField: "Content-Type") ?? ""
-        return http.statusCode == 200 && type.contains("image")
+        if (300..<400).contains(http.statusCode) {
+            let location = http.value(
+                forHTTPHeaderField: "Location") ?? ""
+            if location.contains("now_printing") { return false }
+        }
+        return await imageReachable(urlString, referer: referer)
     }
 
     /// GET 首段验真（拒 HEAD 的图床）：200/206 且图片类型。
@@ -88,9 +96,22 @@ enum StillHTTP {
             .data(for: request),
               let http = response as? HTTPURLResponse
         else { return false }
-        let type = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+        let type = (http.value(forHTTPHeaderField: "Content-Type")
+            ?? "").lowercased()
+        if (300..<400).contains(http.statusCode) {
+            let location = http.value(
+                forHTTPHeaderField: "Location") ?? ""
+            return !location.contains("now_printing")
+                && (location.contains(".jpg")
+                    || location.contains(".jpeg")
+                    || location.contains(".png")
+                    || location.contains(".webp"))
+        }
+        // 只拒 HTML/文本占位页；octet-stream 等怪类型
+        // 也算图（下载存本地时再按图片头校验）。
         return (http.statusCode == 200 || http.statusCode == 206)
-            && type.contains("image")
+            && !type.contains("text/html")
+            && !type.contains("text/plain")
     }
 
     /// 预告片验真：200/206 且视频类型才存。
@@ -317,20 +338,29 @@ enum StillScraper {
             for await item in group { collected.append(item) }
             return collected.sorted { $0.0 < $1.0 }.map { $0.1 }
         }
-        var out: [String] = []
-        for (url, ok) in zip(urls, flags) {
-            guard ok else { break }
-            out.append(url)
-        }
-        return out
+        // 单张验失败只丢那张，不截断后面整串。
+        return zip(urls, flags).filter { $0.1 }.map { $0.0 }
     }
 
     /// DMM 直链：cid 六种拼法并行验首图，302 占位绝不存。
     private static func dmmStills(code: String) async -> [String]? {
         guard let cid = FallbackScrapers.contentID(from: code)
         else { return nil }
-        let variants = [cid, "1" + cid, "h_118" + cid,
+        var variants = [cid, "1" + cid, "h_118" + cid,
                         "118" + cid, "2" + cid, "6" + cid]
+        // 数字位数变体（4 位补零/不补零）也试，
+        // 302 占位仍绝不存，不串片。
+        if let parts = FallbackScrapers.standardParts(from: code) {
+            let prefix = parts.prefix.lowercased()
+            let four = String(repeating: "0",
+                              count: max(0, 4 - parts.digits.count))
+                + parts.digits
+            for extra in [prefix + four, prefix + parts.digits,
+                          "1" + prefix + four]
+            where !variants.contains(extra) {
+                variants.append(extra)
+            }
+        }
         let hits = await withTaskGroup(of: (Int, Bool).self) { group in
             for (i, variant) in variants.enumerated() {
                 group.addTask {
@@ -371,9 +401,10 @@ enum StillScraper {
         // 番号、错拼 403，不串片。
         let prefixMap = ["gana": "318", "luxu": "259",
                          "mium": "300", "siro": "456"]
-        var labelVariants = [label]
+        var labelVariants = [label, label.uppercased()]
         if let prefix = prefixMap[label] {
             labelVariants.append(prefix + label)
+            labelVariants.append(prefix + label.uppercased())
         }
         var segments: [String] = []
         if isPrestigeLabel(code) { segments.append("prestige") }
@@ -381,8 +412,9 @@ enum StillScraper {
             segments.append("shirouto")
         }
         if label.hasSuffix("gana") { segments.append("nanpatv") }
-        for extra in ["prestige", "shirouto", "nanpatv", "mgstage",
-                      "realworks", "hmp", "bibian"]
+        for extra in ["prestige", "shirouto", "nanpatv", "nanpa",
+                      "nampatv", "giga", "mgstage", "realworks",
+                      "hmp", "bibian", "luxu", "mium"]
         where !segments.contains(extra) { segments.append(extra) }
         var combos: [(segment: String, label: String)] = []
         for variant in labelVariants {
@@ -432,7 +464,7 @@ enum StillScraper {
                 + "product_detail/\(variant)/"
             if let html = await StillHTTP.fetchHTML(
                 url, referer: "https://www.mgstage.com/",
-                cookie: "adc=1"),
+                cookie: "adc=1; age_check_done=1"),
                pageContainsCode(html, code: code),
                let stills = await codeMatchedImages(
                 html: html, base: "https://www.mgstage.com",
@@ -623,7 +655,7 @@ enum StillScraper {
                 + "product_detail/\(code)/"
             if let html = await StillHTTP.fetchHTML(
                 url, referer: "https://www.mgstage.com/",
-                cookie: "adc=1") {
+                cookie: "adc=1; age_check_done=1") {
                 for mp4 in extractVideos(html, base: "https://www.mgstage.com")
                 where pageContainsCode(mp4, code: code) {
                     candidates.append((mp4, "https://www.mgstage.com/"))
@@ -808,7 +840,24 @@ extension LibraryStore {
                     for await item in group { collected.append(item) }
                     return collected.sorted { $0.0 < $1.0 }
                 }
-                for (offset, result) in results {
+                // 剧照下载存本地（封面缓存目录，备份自动
+                // 包含），开不开 VPN 都能看；存不下的丢弃，
+                // 一张都存不下算没刮到并报原因。
+                var localized: [Int: StillScraper.Result] = [:]
+                for (offset, result) in results
+                where !result.stills.isEmpty {
+                    var copy = result
+                    copy.stills = await StillLocalStore.store(
+                        urls: result.stills,
+                        code: jobs[offset].code)
+                    if copy.stills.isEmpty {
+                        copy.reasons.append(
+                            "剧照下载存本地失败（网络/VPN）")
+                    }
+                    localized[offset] = copy
+                }
+                for (offset, rawResult) in results {
+                    let result = localized[offset] ?? rawResult
                     let job = jobs[offset]
                     if let index = entryIndex(identityOrCode: job.id) {
                         if !result.stills.isEmpty
@@ -862,7 +911,79 @@ extension LibraryStore {
     }
 }
 
+extension LibraryStore {
+    /// 旧版远程剧照链接迁移存本地（打开详情时触发，
+    /// 成功后 stillURLs 换成本地引用，之后不走网络）。
+    func migrateStillsToLocal(entryID: String) {
+        guard let index = entryIndex(identityOrCode: entryID),
+              let urls = entries[index].metadata?.stillURLs,
+              urls.contains(where: { $0.hasPrefix("http") })
+        else { return }
+        let code = entries[index].code
+        Task { @MainActor in
+            let refs = await StillLocalStore.store(
+                urls: urls, code: code)
+            guard !refs.isEmpty,
+                  let i = entryIndex(identityOrCode: entryID)
+            else { return }
+            entries[i].metadata?.stillURLs = refs
+            saveCache()
+        }
+    }
+}
+
 // MARK: - 剧照图加载（降采样解码+缓存，滑动不卡）
+
+/// 剧照本地文件：存封面缓存目录 `<番号>-still-<n>.jpg`，
+/// stillURLs 存 `stillfile:<键>` 引用。备份导出/导入走
+/// 既有封面文件通道自动包含，不改备份合并逻辑。
+enum StillLocalStore {
+    static func ref(code: String, index: Int) -> String {
+        "stillfile:\(code)-still-\(index + 1)"
+    }
+    static func key(fromRef ref: String) -> String? {
+        ref.hasPrefix("stillfile:")
+            ? String(ref.dropFirst("stillfile:".count)) : nil
+    }
+    /// 并行下载存本地，返回成功引用的有序列表。
+    static func store(urls: [String], code: String) async -> [String] {
+        let flags = await withTaskGroup(of: (Int, Bool).self) { group in
+            for (i, url) in urls.enumerated() {
+                group.addTask {
+                    if key(fromRef: url) != nil { return (i, true) }
+                    var request = URLRequest(
+                        url: URL(string: url) ?? URL(fileURLWithPath: "/"))
+                    request.timeoutInterval = 20
+                    request.setValue(StillHTTP.userAgent,
+                                     forHTTPHeaderField: "User-Agent")
+                    request.setValue(referer(for: url),
+                                     forHTTPHeaderField: "Referer")
+                    guard let (data, response) = try? await URLSession
+                            .shared.data(for: request),
+                          let http = response as? HTTPURLResponse,
+                          http.statusCode == 200,
+                          !data.isEmpty,
+                          CoverCache.shared.store(
+                            data: data,
+                            code: "\(code)-still-\(i + 1)")
+                    else { return (i, false) }
+                    return (i, true)
+                }
+            }
+            var collected: [(Int, Bool)] = []
+            for await item in group { collected.append(item) }
+            return collected.sorted { $0.0 < $1.0 }
+        }
+        return flags.filter { $0.1 }.map { ref(code: code, index: $0.0) }
+    }
+    private static func referer(for url: String) -> String {
+        if url.contains("dmm.co.jp") { return "https://www.dmm.co.jp/" }
+        if url.contains("mgstage.com") { return "https://www.mgstage.com/" }
+        if url.contains("javdb") { return "https://javdb.com/" }
+        if url.contains("javbus") { return "https://www.javbus.com/" }
+        return "https://www.google.com/"
+    }
+}
 
 enum StillImageLoader {
     private static let cache: NSCache<NSString, UIImage> = {
@@ -876,6 +997,28 @@ enum StillImageLoader {
                      maxPixel: CGFloat) async -> UIImage? {
         let key = "\(urlString)|\(Int(maxPixel))" as NSString
         if let hit = cache.object(forKey: key) { return hit }
+        // 本地剧照引用：直接读文件，不走网络。
+        if let localKey = StillLocalStore.key(fromRef: urlString) {
+            guard let data = CoverCache.shared.cachedData(
+                    for: localKey),
+                  let source = CGImageSourceCreateWithData(
+                    data as CFData, nil)
+            else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(
+                source, 0, options as CFDictionary)
+            else { return nil }
+            let image = UIImage(cgImage: cg)
+            cache.setObject(image, forKey: key,
+                            cost: Int(image.size.width
+                                      * image.size.height * 4))
+            return image
+        }
         guard let url = URL(string: urlString) else { return nil }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
@@ -1040,6 +1183,7 @@ struct TrailerStillsSection: View {
                 .disabled(store.isScraping)
             }
         }
+        .task { store.migrateStillsToLocal(entryID: entry.id) }
         .fullScreenCover(item: Binding(
             get: { pagerIndex.map { StillPagerItem(index: $0) } },
             set: { pagerIndex = $0?.index })) { item in
@@ -1155,7 +1299,6 @@ struct StillPagerView: View {
     @Environment(\.dismiss) private var dismiss
     let stills: [String]
     @State private var index: Int
-    @State private var dragX: CGFloat = 0
     @State private var dragY: CGFloat = 0
     @State private var zoomed = false
 
@@ -1165,80 +1308,62 @@ struct StillPagerView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                Color.black
-                    .opacity(1.0 - Double(min(abs(dragY) / 500.0, 0.6)))
-                    .ignoresSafeArea()
-                HStack(spacing: 0) {
-                    ForEach(Array(stills.enumerated()),
-                            id: \.offset) { _, url in
-                        ZoomableStillView(urlString: url,
-                                          zoomed: $zoomed)
-                            .frame(width: geo.size.width,
-                                   height: geo.size.height)
-                    }
+        ZStack {
+            Color.black
+                .opacity(1.0 - Double(min(abs(dragY) / 500.0, 0.6)))
+                .ignoresSafeArea()
+            // 系统分页负责左右滑（自研手势会被缩放拖动抢，
+            // 真机滑不动）；下滑退出走 simultaneous 手势，
+            // 只认明显竖直拖动，不抢横滑。
+            TabView(selection: $index) {
+                ForEach(Array(stills.enumerated()),
+                        id: \.offset) { i, url in
+                    ZoomableStillView(urlString: url,
+                                      zoomed: $zoomed)
+                        .tag(i)
                 }
-                .frame(width: geo.size.width,
-                       alignment: .leading)
-                .offset(x: -CGFloat(index) * geo.size.width + dragX,
-                        y: dragY)
-                .gesture(pagerGesture(width: geo.size.width))
-                VStack {
-                    HStack {
-                        Button {
-                            dismiss()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 30))
-                                .foregroundStyle(.white.opacity(0.85))
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .scrollDisabled(zoomed)
+            .offset(y: dragY)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24)
+                    .onChanged { value in
+                        guard !zoomed else { return }
+                        let w = value.translation.width
+                        let h = value.translation.height
+                        if h > 0, abs(h) > abs(w) * 1.6 {
+                            dragY = h
                         }
-                        Spacer()
-                        Text("\(index + 1) / \(stills.count)")
-                            .foregroundStyle(.white)
                     }
-                    .padding()
+                    .onEnded { _ in
+                        if dragY > 110 {
+                            dismiss()
+                        } else {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                dragY = 0
+                            }
+                        }
+                    })
+            VStack {
+                HStack {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
                     Spacer()
+                    Text("\(index + 1) / \(stills.count)")
+                        .foregroundStyle(.white)
                 }
+                .padding()
+                Spacer()
             }
         }
         .onAppear { preload(around: index) }
         .onChange(of: index) { preload(around: $0) }
-    }
-
-    private func pagerGesture(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 12)
-            .onChanged { value in
-                guard !zoomed else { return }
-                let w = value.translation.width
-                let h = value.translation.height
-                if abs(h) > abs(w) * 1.4 {
-                    // 下滑退出跟手（只向下）。
-                    dragY = max(h, 0)
-                    dragX = 0
-                } else {
-                    dragX = w
-                    dragY = 0
-                }
-            }
-            .onEnded { value in
-                guard !zoomed else { return }
-                let w = value.translation.width
-                let h = value.translation.height
-                if h > 110, abs(h) > abs(w) * 1.4 {
-                    dismiss()
-                    return
-                }
-                withAnimation(.easeOut(duration: 0.22)) {
-                    if w < -60, index < stills.count - 1 {
-                        index += 1
-                    } else if w > 60, index > 0 {
-                        index -= 1
-                    }
-                    dragX = 0
-                    dragY = 0
-                }
-            }
     }
 
     private func preload(around i: Int) {
@@ -1281,7 +1406,7 @@ struct ZoomableStillView: View {
                             }
                         })
                 .simultaneousGesture(
-                    DragGesture()
+                    DragGesture(minimumDistance: 2)
                         .onChanged { value in
                             guard scale > 1 else { return }
                             offset = CGSize(

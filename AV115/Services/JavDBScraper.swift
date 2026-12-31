@@ -45,11 +45,26 @@ struct JavDBScraper {
     /// 只抓剧照区大图，番号核对页面，刮不到抛明确原因。
     func scrapeStills(code: String) async throws -> [String] {
         // 长等待+重试：开/关 VPN 哪个通哪个，不死磕。
-        let searchHTML = try await fetchHTML(
-            path: "/search?q=\(code.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? code)&f=all",
-            timeout: 30, retries: 2)
-        guard let detailPath = Self.findDetailPath(
-            in: searchHTML, code: code) else {
+        // 搜索多拼法宽松匹配：带横杠/去横杠/小写都试，
+        // 任一拼法找到番号对上的详情就用。
+        let queries = [code,
+                       code.replacingOccurrences(of: "-", with: ""),
+                       code.lowercased(),
+                       code.replacingOccurrences(of: "-", with: " ")]
+        var detailPath: String?
+        var lastError: Error?
+        for query in queries where detailPath == nil {
+            do {
+                let html = try await fetchHTML(
+                    path: "/search?q=\(query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query)&f=all",
+                    timeout: 30, retries: 1)
+                detailPath = Self.findDetailPath(in: html, code: code)
+            } catch {
+                lastError = error
+            }
+        }
+        guard let detailPath else {
+            if let lastError { throw lastError }
             throw JavDBError.notFound(code)
         }
         let detailHTML = try await fetchHTML(
@@ -83,9 +98,10 @@ struct JavDBScraper {
         guard let start = html.range(of: "preview-images") else {
             throw JavDBError.parseFailed("详情页没有剧照区")
         }
-        var segment = String(html[start.lowerBound...])
-        for stop in ["magnets-content", "related", "推薦",
-                     "推荐", "同系列", "演員其他"] {
+        var segment = String(html[start.lowerBound...]
+            .prefix(120000))
+        for stop in ["magnets-content", "同系列", "演員其他",
+                     "演員的其他"] {
             if let end = segment.range(of: stop) {
                 segment = String(segment[..<end.lowerBound])
                 break
@@ -213,17 +229,24 @@ struct JavDBScraper {
     /// 在搜索结果里找番号精确匹配的详情链接。
     /// 结果项结构大致为 <a class="box" href="/v/xxxx">…<div class="video-title">番号 标题</div>…</a>
     static func findDetailPath(in html: String, code: String) -> String? {
-        let pattern = #"<a[^>]+class="[^"]*box[^"]*"[^>]+href="(/v/[^"]+)"[^>]*>(.*?)</a>"#
+        let pattern = #"<a[^>]+href="(/v/[^"]+)"[^>]*>(.*?)</a>"#
         let matches = regexMatches(pattern: pattern, in: html, options: [.dotMatchesLineSeparators])
         // 严格匹配：结果文本归一化后必须包含目标番号归一化键，
         // 绝不拿第一个/唯一搜索结果凑数，避免挂错封面。
         let normalizedCode = CodeExtractor.normalizeKey(code)
         for groups in matches where groups.count >= 3 {
             let href = groups[1]
-            let innerKey = CodeExtractor.normalizeKey(stripTags(groups[2]))
+            let innerKey = CodeExtractor.normalizeKey(
+                stripTags(groups[0]))
             if innerKey.contains(normalizedCode) {
                 return href
             }
+        }
+        // 兜底：页面任意位置番号紧邻的 /v/ 链接。
+        if let href = firstCapture(
+            pattern: #"href="(/v/[^"]+)"[^>]*>[^<]*"# + code,
+            in: html, options: [.caseInsensitive]) {
+            return href
         }
         return nil
     }
