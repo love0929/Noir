@@ -25,6 +25,10 @@ struct JavDBStillPreview: Identifiable {
     }
     let entryID: String
     let code: String
+    /// 临时借名刮削时借的番号（只显示，不进库不进备份）。
+    var borrowedCode: String? = nil
+    /// 来源渠道名（JavDB / DMM / MGStage 等）。
+    var sourceName: String = "JavDB"
     /// 大图/小图成对：预览直接看大图（小图图床被挡），保存复用。
     let items: [Item]
     var urls: [String] { items.map { $0.large } }
@@ -1002,6 +1006,79 @@ extension LibraryStore {
                 + (missed.isEmpty ? ""
                    : "，没刮到 \(missed.count) 部")
             completion(missed)
+        }
+    }
+
+    /// 临时改名借刮：只借番号刮一次，库里名称/番号/封面/
+    /// 演员全不动，借名不保存不进库不进备份，用完扔掉。
+    /// 番号核对以借名准，剧照挂回原条目，保存后本地
+    /// 文件进备份。正常渠道和手动 JavDB 都先预览确认。
+    func scrapeStillsBorrowed(
+        entryID: String,
+        borrowedCode rawBorrowed: String,
+        manualJavDB: Bool,
+        completion: @escaping ([StillMiss]) -> Void
+    ) {
+        let borrowed = rawBorrowed
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+        guard !isScraping, !borrowed.isEmpty,
+              let entry = entry(code: entryID) else {
+            completion([]); return
+        }
+        isScraping = true
+        progressText = "借名刮剧照 \(entry.code)"
+            + "（借 \(borrowed)）"
+        Task { @MainActor in
+            let result = manualJavDB
+                ? await StillScraper.manualJavDB(code: borrowed)
+                : await StillScraper.scrape(code: borrowed)
+            func miss(_ reason: String) -> [StillMiss] {
+                [StillMiss(entryID: entryID, code: entry.code,
+                           reason: "借名 \(borrowed)：\(reason)")]
+            }
+            guard !result.stills.isEmpty else {
+                isScraping = false
+                progressText = "借名刮剧照没刮到 \(entry.code)"
+                completion(miss(result.reasons
+                    .joined(separator: "；")))
+                return
+            }
+            let decision = await awaitJavDBStillPreview(
+                JavDBStillPreview(
+                    entryID: entryID,
+                    code: entry.code,
+                    borrowedCode: borrowed,
+                    sourceName: manualJavDB
+                        ? "JavDB" : (result.source ?? "正常渠道"),
+                    items: zip(result.stills,
+                               result.thumbs.isEmpty
+                                   ? result.stills
+                                   : result.thumbs)
+                        .map { JavDBStillPreview.Item(
+                            large: $0.0, thumb: $0.1) },
+                    isBatch: false))
+            guard decision == .save else {
+                isScraping = false
+                progressText = "借名剧照未保存 \(entry.code)"
+                completion(miss("预览未保存"))
+                return
+            }
+            progressText = "正在保存剧照 \(entry.code)"
+            // 本地文件键用原番号，与删除/备份通道一致。
+            let refs = await StillLocalStore.store(
+                urls: result.stills, code: entry.code)
+            isScraping = false
+            guard !refs.isEmpty else {
+                progressText = "借名剧照保存失败 \(entry.code)"
+                completion(miss("剧照下载存本地失败（网络/VPN）"))
+                return
+            }
+            applyStills(entryID: entryID, code: entry.code,
+                        refs: refs, source: result.source)
+            saveCache()
+            progressText = "借名刮剧照完成：保存 1 部"
+            completion([])
         }
     }
 
@@ -2108,7 +2185,10 @@ struct JavDBStillPreviewView: View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(preview.code) · 来源 JavDB")
+                    Text(preview.code
+                         + (preview.borrowedCode.map {
+                             " · 借名 \($0)" } ?? "")
+                         + " · 来源 \(preview.sourceName)")
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                     Text("刮到 \(preview.items.count) 张剧照")
@@ -2187,7 +2267,7 @@ struct JavDBStillPreviewView: View {
                 }
             }
             .padding(16)
-            .navigationTitle("JavDB 剧照")
+            .navigationTitle("\(preview.sourceName) 剧照")
             .navigationBarTitleDisplayMode(.inline)
         }
     }
@@ -2200,13 +2280,16 @@ struct StillMissedListView: View {
     @Environment(\.dismiss) private var dismiss
     @State var missed: [StillMiss]
     @State private var message: String?
+    /// 临时改名借刮的目标条目与借名输入。
+    @State private var renameItem: StillMiss?
+    @State private var renameText: String = ""
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     Text("没刮到 \(missed.count) 部，空着没瞎加。"
-                         + "点一部手动JavDB刮，或全部刮。")
+                         + "点一部手动JavDB刮，或改名重刮，或全部刮。")
                         .font(.system(size: 14))
                         .foregroundStyle(.secondary)
                     if let message {
@@ -2215,20 +2298,27 @@ struct StillMissedListView: View {
                     }
                 }
                 ForEach(missed) { item in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(item.code)
-                                .font(.system(size: 17, weight: .semibold))
-                            Text(item.reason)
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(item.code)
+                            .font(.system(size: 17, weight: .semibold))
+                        Text(item.reason)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            Button("手动刮 ›") {
+                                scrape(ids: [item.entryID])
+                            }
+                            .buttonStyle(.borderedProminent)
+                            Button("改名重刮") {
+                                renameText = item.code
+                                renameItem = item
+                            }
+                            .buttonStyle(.bordered)
                         }
-                        Spacer()
-                        Button("手动刮 ›") {
-                            scrape(ids: [item.entryID])
-                        }
+                        .controlSize(.small)
                         .disabled(store.isScraping)
                     }
+                    .padding(.vertical, 2)
                 }
             }
             .navigationTitle("没刮到剧照")
@@ -2268,6 +2358,80 @@ struct StillMissedListView: View {
             JavDBStillPreviewView(preview: preview)
                 .environmentObject(store)
                 .interactiveDismissDisabled(true)
+        }
+        .sheet(item: $renameItem) { item in
+            NavigationStack {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("\(item.code) 临时改名")
+                        .font(.system(size: 22, weight: .bold))
+                    TextField("借用的番号", text: $renameText)
+                        .textFieldStyle(.roundedBorder)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .font(.system(size: 17))
+                    Text("只借名刮一次，库里名称、番号、封面、"
+                         + "演员全不动，借名用完扔掉，"
+                         + "不进库不进备份。刮到的剧照挂回"
+                         + "这部，保存后进备份。")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        Button("正常渠道刮") {
+                            startBorrowed(item: item,
+                                          manualJavDB: false)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .frame(maxWidth: .infinity)
+                        Button("手动 JavDB 刮") {
+                            startBorrowed(item: item,
+                                          manualJavDB: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity)
+                    }
+                    .disabled(renameText
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                        .isEmpty)
+                    Spacer()
+                }
+                .padding(16)
+                .navigationTitle("改名重刮")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { renameItem = nil }
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
+    }
+
+    private func startBorrowed(item: StillMiss,
+                               manualJavDB: Bool) {
+        let borrowed = renameText
+        renameItem = nil
+        // 等改名弹窗收起再刮，避免与预览弹窗抢呈现。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            store.scrapeStillsBorrowed(
+                entryID: item.entryID,
+                borrowedCode: borrowed,
+                manualJavDB: manualJavDB) { list in
+                if list.isEmpty {
+                    message = "\(item.code) 借名剧照已保存"
+                    missed.removeAll {
+                        $0.entryID == item.entryID
+                    }
+                    if missed.isEmpty { dismiss() }
+                } else {
+                    missed = missed.map {
+                        $0.entryID == item.entryID
+                            ? list[0] : $0
+                    }
+                    message = "\(item.code) 还没刮到，原因在下面"
+                }
+            }
         }
     }
 
