@@ -1213,15 +1213,15 @@ struct SettingsView: View {
                             .fill(Color.accentColor)
                             .frame(width: max(
                                 84,
-                                280 * min(max(
+                                260 * min(max(
                                     store.backupProgress, 0), 1)))
                         Text("\(min(99, max(1, Int(store.backupProgress * 100))))%")
                             .font(.system(size: 40, weight: .bold,
                                           design: .rounded))
                             .foregroundStyle(.primary)
-                            .frame(width: 280)
+                            .frame(width: 260)
                     }
-                    .frame(width: 280, height: 84)
+                    .frame(width: 260, height: 84)
                     .animation(.linear(duration: 0.15),
                                value: store.backupProgress)
                     if !store.backupProgressPhase.isEmpty {
@@ -1230,10 +1230,10 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .padding(28)
+                .padding(24)
                 .background(.regularMaterial,
                             in: RoundedRectangle(cornerRadius: 24))
-                .padding(40)
+                .padding(24)
             }
         }
         .sheet(isPresented: $showBackupImporter) {
