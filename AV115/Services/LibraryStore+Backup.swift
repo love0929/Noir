@@ -51,6 +51,17 @@ final class BackupProgressReporter: @unchecked Sendable {
     }
 }
 
+/// 导出结果计数（实际写入包内的条目/图片当场数）。
+private struct BackupExportOutcome {
+    var filmCount: Int
+    var imageCount: Int
+    var coverCount: Int
+    var avatarCount: Int
+    var actresses: Int
+    var performers: Int
+    var packageBytes: Int64
+}
+
 extension LibraryStore {
 
     // MARK: - 导出备份
@@ -92,217 +103,21 @@ extension LibraryStore {
             .appendingPathComponent(fileName)
         try? FileManager.default.removeItem(at: destination)
 
-        struct ExportOutcome {
-            var filmCount: Int
-            var imageCount: Int
-            var coverCount: Int
-            var avatarCount: Int
-            var actresses: Int
-            var performers: Int
-            var packageBytes: Int64
-        }
-
-        let outcome: ExportOutcome
+        let outcome: BackupExportOutcome
         do {
             outcome = try await Task.detached(
                 priority: .userInitiated
             ) {
-                // 备份副本里每条都补唯一 entryID（本地
-                // entries 不写回）：同番号拆分兄弟各有
-                // 身份证，恢复时不再按番号被合并。
-                let backupEntries = Self.entriesWithUniqueBackupIDs(
-                    snapshotEntries)
-                let covers = Self.coverFilesWithSplitAliases(
-                    CoverCache.shared.allCoverFiles(),
-                    originalEntries: snapshotEntries,
-                    backupEntries: backupEntries)
-                // 自定义头像只导出档案引用的文件；头像
-                // 文件已丢失/损坏的档案清掉头像键，分类
-                // 照常保留，避免备份引用不存在的图片。
-                let profiles = snapshotProfiles.values
-                    .sorted { $0.name < $1.name }
-                    .map { profile -> ActressProfile in
-                        var profile = profile
-                        if let key = profile.customAvatarKey,
-                           !Self.hasValidImageHeader(
-                               at: CoverCache.shared
-                                   .customAvatarFileURL(for: key)) {
-                            profile.customAvatarKey = nil
-                        }
-                        return profile
-                    }
-                let avatarFileCandidates: [(key: String, url: URL,
-                                   size: Int64, modifiedAt: Date?)] =
-                    profiles.compactMap { profile in
-                        guard let key = profile.customAvatarKey
-                        else { return nil }
-                        let url = CoverCache.shared
-                            .customAvatarFileURL(for: key)
-                        guard FileManager.default.fileExists(
-                            atPath: url.path) else { return nil }
-                        let attrs = try? FileManager.default
-                            .attributesOfItem(atPath: url.path)
-                        return (key: key, url: url,
-                                size: (attrs?[.size] as? NSNumber)?
-                                    .int64Value ?? 0,
-                                modifiedAt: attrs?[.modificationDate]
-                                    as? Date)
-                    }
-                var seenAvatarKeys = Set<String>()
-                let avatarFiles = avatarFileCandidates.filter {
-                    seenAvatarKeys.insert($0.key).inserted
-                }
-                let exportedAt = Date()
-                let manifest = KinoBackupManifest(
-                    magic: KinoBackupManifest.magicValue,
-                    formatVersion:
-                        KinoBackupManifest.currentFormatVersion,
-                    exportedAt: exportedAt,
-                    appVersion: "2.9.4",
-                    entries: backupEntries,
-                    unrecognizedFiles: snapshotUnrecognized,
-                    uncategorizedFolders: snapshotFolders,
-                    importedFolders: snapshotImported,
-                    unmatchedSubtitles: snapshotSubtitles,
-                    playbackProgress: snapshotProgress,
-                    covers: covers.map {
-                        KinoBackupManifest.CoverInfo(
-                            key: $0.key, fileName: "\($0.key).jpg",
-                            size: $0.size, modifiedAt: $0.modifiedAt)
-                    },
-                    actressProfiles: profiles,
-                    customAvatars: avatarFiles.map {
-                        KinoBackupManifest.CoverInfo(
-                            key: $0.key, fileName: "\($0.key).jpg",
-                            size: $0.size, modifiedAt: $0.modifiedAt)
-                    })
-                let manifestData = try JSONEncoder().encode(manifest)
-                let imageBytes = covers.reduce(Int64(0)) {
-                        $0 + $1.size
-                    } + avatarFiles.reduce(Int64(0)) { $0 + $1.size }
-                // 工作量：打包 = 清单 1 遍 + 图片 2 遍
-                // （CRC + 写入）；质检 = 清单 + 图片 1 遍。
-                // 图片总字节接近 ZIP32 上限或条目数接近
-                // 上限时启用 ZIP64；小包保持旧格式。
-                let useZip64 = imageBytes > 4_000_000_000
-                    || covers.count + avatarFiles.count > 60_000
-                // 中央目录尾巴也计工作量：每条 46 字节
-                // 记录 + 文件名 + ZIP64 extra，另加结尾
-                // 记录，进度不在打包尾巴停住。
-                let centralEntryCount = 1 + covers.count
-                    + avatarFiles.count
-                let centralWork = UInt64(centralEntryCount * 46)
-                    + UInt64("manifest.json".utf8.count)
-                    + covers.reduce(UInt64(0)) {
-                        $0 + UInt64("Covers/\($1.key).jpg"
-                            .utf8.count)
-                    }
-                    + avatarFiles.reduce(UInt64(0)) {
-                        $0 + UInt64("Avatars/\($1.key).jpg"
-                            .utf8.count)
-                    }
-                    + (useZip64
-                        ? UInt64(centralEntryCount * 24) + 56 + 20
-                        : 0)
-                    + 22
-                let packagingWork = UInt64(manifestData.count)
-                    + UInt64(max(imageBytes, 0)) * 2
-                    + centralWork
-                let qcWork = UInt64(manifestData.count)
-                    + UInt64(max(imageBytes, 0))
-                let totalWork = max(packagingWork + qcWork, 1)
-                var writer = try ZipStoredWriter(
-                    url: destination, useZip64: useZip64)
-                writer.onBytesProcessed = { processed in
-                    reporter.report(
-                        Double(processed) / Double(totalWork),
-                        phase: "打包中")
-                }
-                try writer.add(name: "manifest.json",
-                               data: manifestData,
-                               modifiedAt: exportedAt)
-                for cover in covers {
-                    try writer.addFile(
-                        name: "Covers/\(cover.key).jpg",
-                        url: cover.url,
-                        modifiedAt: cover.modifiedAt ?? exportedAt)
-                }
-                for avatar in avatarFiles {
-                    try writer.addFile(
-                        name: "Avatars/\(avatar.key).jpg",
-                        url: avatar.url,
-                        modifiedAt: avatar.modifiedAt ?? exportedAt)
-                }
-                try writer.finish()
-
-                // 导出后质检：重新打开包逐文件验 CRC，
-                // 再对清单引用与写入计数。质检只读不改
-                // 包；不过关抛错，绝不报成功。
-                reporter.report(
-                    Double(packagingWork) / Double(totalWork),
-                    phase: "质检中")
-                do {
-                    let reader = try ZipStoredReader(url: destination)
-                    try reader.verifyAll { verified, _ in
-                        reporter.report(
-                            Double(packagingWork + verified)
-                                / Double(totalWork),
-                            phase: "质检中")
-                    }
-                    try Self.verifyManifestReferences(
-                        manifest, reader: reader)
-                    guard reader.entries.count
-                            == 1 + covers.count + avatarFiles.count
-                    else {
-                        throw KinoBackupError.message(
-                            "包内文件数对不上（写入 "
-                            + "\(1 + covers.count + avatarFiles.count)"
-                            + "，读出 \(reader.entries.count)）")
-                    }
-                } catch {
-                    throw KinoBackupError.message(
-                        "导出质检没通过："
-                        + error.localizedDescription
-                        + "。这份备份包不要用，请重新导出。")
-                }
-
-                // 女优/女演员计数从实际写入的条目 + 档案
-                // 当场数，与女优页口径一致（可见条目按
-                // 分类归属分组，再按档案分类分两类）。
-                var categoryByName: [String: ActressProfileCategory]
-                    = [:]
-                for profile in profiles {
-                    categoryByName[profile.name] = profile.category
-                }
-                var leadNames = Set<String>()
-                for entry in backupEntries
-                where entry.isLibraryVisible {
-                    if let lead = entry.effectiveCategoryActress,
-                       !lead.isEmpty {
-                        leadNames.insert(lead)
-                    }
-                }
-                var actresses = 0
-                var performers = 0
-                for name in leadNames {
-                    if (categoryByName[name] ?? .actress)
-                        == .actress {
-                        actresses += 1
-                    } else {
-                        performers += 1
-                    }
-                }
-                let packageBytes = (try? FileManager.default
-                    .attributesOfItem(atPath: destination.path))?
-                    [.size] as? NSNumber
-                return ExportOutcome(
-                    filmCount: backupEntries.count,
-                    imageCount: covers.count + avatarFiles.count,
-                    coverCount: covers.count,
-                    avatarCount: avatarFiles.count,
-                    actresses: actresses,
-                    performers: performers,
-                    packageBytes: packageBytes?.int64Value ?? 0)
+                try Self.performExport(
+                    snapshotEntries: snapshotEntries,
+                    snapshotProfiles: snapshotProfiles,
+                    snapshotUnrecognized: snapshotUnrecognized,
+                    snapshotFolders: snapshotFolders,
+                    snapshotImported: snapshotImported,
+                    snapshotSubtitles: snapshotSubtitles,
+                    snapshotProgress: snapshotProgress,
+                    destination: destination,
+                    reporter: reporter)
             }.value
         } catch {
             backupProgressPhase = ""
@@ -332,6 +147,342 @@ extension LibraryStore {
                 + "（封面\(outcome.coverCount)张、"
                 + "自定义头像\(outcome.avatarCount)张）")
         return destination
+    }
+
+    /// 导出后台实作（打包 + 导出后质检 + 当场计数）。
+    /// 独立成函数而不是塞进 Task.detached 闭包：
+    /// 闭包太长会让编译器类型检查超时（2.9.4 首编
+    /// 实测），拆出来每段单独检查。
+    nonisolated static func performExport(
+        snapshotEntries: [LibraryEntry],
+        snapshotProfiles: [String: ActressProfile],
+        snapshotUnrecognized: [VideoFile],
+        snapshotFolders: [UncategorizedFolder],
+        snapshotImported: [ImportedFolderRecord],
+        snapshotSubtitles: [SubtitleFile],
+        snapshotProgress: [String: PlaybackProgress],
+        destination: URL,
+        reporter: BackupProgressReporter
+    ) throws -> BackupExportOutcome {
+        // 备份副本里每条都补唯一 entryID（本地
+        // entries 不写回）：同番号拆分兄弟各有
+        // 身份证，恢复时不再按番号被合并。
+        let backupEntries = Self.entriesWithUniqueBackupIDs(
+            snapshotEntries)
+        let covers = Self.coverFilesWithSplitAliases(
+            CoverCache.shared.allCoverFiles(),
+            originalEntries: snapshotEntries,
+            backupEntries: backupEntries)
+        // 自定义头像只导出档案引用的文件；头像
+        // 文件已丢失/损坏的档案清掉头像键，分类
+        // 照常保留，避免备份引用不存在的图片。
+        let profiles = snapshotProfiles.values
+            .sorted { $0.name < $1.name }
+            .map { profile -> ActressProfile in
+                var profile = profile
+                if let key = profile.customAvatarKey,
+                   !Self.hasValidImageHeader(
+                       at: CoverCache.shared
+                           .customAvatarFileURL(for: key)) {
+                    profile.customAvatarKey = nil
+                }
+                return profile
+            }
+        let avatarFileCandidates: [(key: String, url: URL,
+                           size: Int64, modifiedAt: Date?)] =
+            profiles.compactMap { profile in
+                guard let key = profile.customAvatarKey
+                else { return nil }
+                let url = CoverCache.shared
+                    .customAvatarFileURL(for: key)
+                guard FileManager.default.fileExists(
+                    atPath: url.path) else { return nil }
+                let attrs = try? FileManager.default
+                    .attributesOfItem(atPath: url.path)
+                return (key: key, url: url,
+                        size: (attrs?[.size] as? NSNumber)?
+                            .int64Value ?? 0,
+                        modifiedAt: attrs?[.modificationDate]
+                            as? Date)
+            }
+        var seenAvatarKeys = Set<String>()
+        let avatarFiles = avatarFileCandidates.filter {
+            seenAvatarKeys.insert($0.key).inserted
+        }
+        let exportedAt = Date()
+        let manifest = KinoBackupManifest(
+            magic: KinoBackupManifest.magicValue,
+            formatVersion:
+                KinoBackupManifest.currentFormatVersion,
+            exportedAt: exportedAt,
+            appVersion: "2.9.4",
+            entries: backupEntries,
+            unrecognizedFiles: snapshotUnrecognized,
+            uncategorizedFolders: snapshotFolders,
+            importedFolders: snapshotImported,
+            unmatchedSubtitles: snapshotSubtitles,
+            playbackProgress: snapshotProgress,
+            covers: covers.map {
+                KinoBackupManifest.CoverInfo(
+                    key: $0.key, fileName: "\($0.key).jpg",
+                    size: $0.size, modifiedAt: $0.modifiedAt)
+            },
+            actressProfiles: profiles,
+            customAvatars: avatarFiles.map {
+                KinoBackupManifest.CoverInfo(
+                    key: $0.key, fileName: "\($0.key).jpg",
+                    size: $0.size, modifiedAt: $0.modifiedAt)
+            })
+        let manifestData = try JSONEncoder().encode(manifest)
+        let imageBytes = covers.reduce(Int64(0)) {
+                $0 + $1.size
+            } + avatarFiles.reduce(Int64(0)) { $0 + $1.size }
+        // 工作量：打包 = 清单 1 遍 + 图片 2 遍
+        // （CRC + 写入）；质检 = 清单 + 图片 1 遍。
+        // 图片总字节接近 ZIP32 上限或条目数接近
+        // 上限时启用 ZIP64；小包保持旧格式。
+        let useZip64 = imageBytes > 4_000_000_000
+            || covers.count + avatarFiles.count > 60_000
+        // 中央目录尾巴也计工作量：每条 46 字节
+        // 记录 + 文件名 + ZIP64 extra，另加结尾
+        // 记录，进度不在打包尾巴停住。
+        let centralEntryCount = 1 + covers.count
+            + avatarFiles.count
+        let centralWork = UInt64(centralEntryCount * 46)
+            + UInt64("manifest.json".utf8.count)
+            + covers.reduce(UInt64(0)) {
+                $0 + UInt64("Covers/\($1.key).jpg"
+                    .utf8.count)
+            }
+            + avatarFiles.reduce(UInt64(0)) {
+                $0 + UInt64("Avatars/\($1.key).jpg"
+                    .utf8.count)
+            }
+            + (useZip64
+                ? UInt64(centralEntryCount * 24) + 56 + 20
+                : 0)
+            + 22
+        let packagingWork = UInt64(manifestData.count)
+            + UInt64(max(imageBytes, 0)) * 2
+            + centralWork
+        let qcWork = UInt64(manifestData.count)
+            + UInt64(max(imageBytes, 0))
+        let totalWork = max(packagingWork + qcWork, 1)
+        var writer = try ZipStoredWriter(
+            url: destination, useZip64: useZip64)
+        writer.onBytesProcessed = { processed in
+            reporter.report(
+                Double(processed) / Double(totalWork),
+                phase: "打包中")
+        }
+        try writer.add(name: "manifest.json",
+                       data: manifestData,
+                       modifiedAt: exportedAt)
+        for cover in covers {
+            try writer.addFile(
+                name: "Covers/\(cover.key).jpg",
+                url: cover.url,
+                modifiedAt: cover.modifiedAt ?? exportedAt)
+        }
+        for avatar in avatarFiles {
+            try writer.addFile(
+                name: "Avatars/\(avatar.key).jpg",
+                url: avatar.url,
+                modifiedAt: avatar.modifiedAt ?? exportedAt)
+        }
+        try writer.finish()
+
+        // 导出后质检：重新打开包逐文件验 CRC，
+        // 再对清单引用与写入计数。质检只读不改
+        // 包；不过关抛错，绝不报成功。
+        reporter.report(
+            Double(packagingWork) / Double(totalWork),
+            phase: "质检中")
+        do {
+            let reader = try ZipStoredReader(url: destination)
+            try reader.verifyAll { verified, _ in
+                reporter.report(
+                    Double(packagingWork + verified)
+                        / Double(totalWork),
+                    phase: "质检中")
+            }
+            try Self.verifyManifestReferences(
+                manifest, reader: reader)
+            guard reader.entries.count
+                    == 1 + covers.count + avatarFiles.count
+            else {
+                throw KinoBackupError.message(
+                    "包内文件数对不上（写入 "
+                    + "\(1 + covers.count + avatarFiles.count)"
+                    + "，读出 \(reader.entries.count)）")
+            }
+        } catch {
+            throw KinoBackupError.message(
+                "导出质检没通过："
+                + error.localizedDescription
+                + "。这份备份包不要用，请重新导出。")
+        }
+
+        // 女优/女演员计数从实际写入的条目 + 档案
+        // 当场数，与女优页口径一致（可见条目按
+        // 分类归属分组，再按档案分类分两类）。
+        var categoryByName: [String: ActressProfileCategory]
+            = [:]
+        for profile in profiles {
+            categoryByName[profile.name] = profile.category
+        }
+        var leadNames = Set<String>()
+        for entry in backupEntries
+        where entry.isLibraryVisible {
+            if let lead = entry.effectiveCategoryActress,
+               !lead.isEmpty {
+                leadNames.insert(lead)
+            }
+        }
+        var actresses = 0
+        var performers = 0
+        for name in leadNames {
+            if (categoryByName[name] ?? .actress)
+                == .actress {
+                actresses += 1
+            } else {
+                performers += 1
+            }
+        }
+        let packageBytes = (try? FileManager.default
+            .attributesOfItem(atPath: destination.path))?
+            [.size] as? NSNumber
+        return BackupExportOutcome(
+            filmCount: backupEntries.count,
+            imageCount: covers.count + avatarFiles.count,
+            coverCount: covers.count,
+            avatarCount: avatarFiles.count,
+            actresses: actresses,
+            performers: performers,
+            packageBytes: packageBytes?.int64Value ?? 0)
+    }
+
+    /// 导入后台实作：导入前质检（逐文件 CRC + 清单
+    /// 引用对数）全过才解包到暂存目录，返回清单。
+    /// 坏包在质检阶段抛错，现有片库不动。独立成
+    /// 函数同 performExport，避免长闭包类型检查超时。
+    nonisolated static func performImportQCAndExtract(
+        url: URL,
+        staging: URL,
+        stagingAvatars: URL,
+        reporter: BackupProgressReporter
+    ) throws -> KinoBackupManifest {
+        let reader: ZipStoredReader
+        do {
+            reader = try ZipStoredReader(url: url)
+        } catch {
+            // 兜底：纯 JSON 清单（无封面）也认。
+            // 质检 = 清单能解码 + 标识/版本对。
+            if let data = try? Data(contentsOf: url),
+               let decoded = try? JSONDecoder().decode(
+                   KinoBackupManifest.self, from: data),
+               decoded.magic
+                   == KinoBackupManifest.magicValue,
+               decoded.formatVersion
+                   <= KinoBackupManifest.currentFormatVersion {
+                reporter.report(0.30, phase: "质检中")
+                return decoded
+            }
+            throw error
+        }
+        guard let manifestEntry = reader.entry(
+                named: "manifest.json") else {
+            throw KinoBackupError.message(
+                "这不是 Noir 备份包（缺 manifest.json）")
+        }
+        let manifestData = try reader.data(for: manifestEntry)
+        let decoded = try JSONDecoder().decode(
+            KinoBackupManifest.self, from: manifestData)
+        guard decoded.magic
+                == KinoBackupManifest.magicValue else {
+            throw KinoBackupError.message(
+                "这不是 Noir 备份包（标识不匹配）")
+        }
+        guard decoded.formatVersion
+                <= KinoBackupManifest.currentFormatVersion
+        else {
+            throw KinoBackupError.message(
+                "备份包版本太新，请先升级 Noir 再导入")
+        }
+        // 导入前质检：逐文件 CRC + 清单引用对数，
+        // 全过才解包。坏包在这里拦住，现有片库
+        // 一根汗毛都不动。
+        do {
+            try reader.verifyAll { verified, total in
+                let fraction = total > 0
+                    ? Double(verified) / Double(total) : 1
+                reporter.report(
+                    0.30 * fraction, phase: "质检中")
+            }
+            try Self.verifyManifestReferences(
+                decoded, reader: reader)
+        } catch {
+            throw KinoBackupError.message(
+                "导入前质检没通过："
+                + error.localizedDescription
+                + "。现有片库没有动，请换一份备份包再试。")
+        }
+        // 解包到暂存目录（后台流式，逐块进度）。
+        try FileManager.default.createDirectory(
+            at: staging, withIntermediateDirectories: true)
+        let extractTotal = decoded.covers.reduce(UInt64(0)) {
+                $0 + UInt64(max($1.size, 0))
+            } + (decoded.customAvatars ?? []).reduce(
+                UInt64(0)) { $0 + UInt64(max($1.size, 0)) }
+        var extracted: UInt64 = 0
+        func extractProgress(_ chunk: UInt64) {
+            extracted += chunk
+            let fraction = extractTotal > 0
+                ? Double(extracted) / Double(extractTotal)
+                : 1
+            reporter.report(
+                0.30 + 0.25 * min(fraction, 1),
+                phase: "解包中")
+        }
+        for cover in decoded.covers {
+            guard let entry = reader.entry(
+                    named: "Covers/\(cover.fileName)")
+            else {
+                // 质检已保证存在；走到这里说明包在
+                // 质检后被换掉，按坏包处理。
+                throw KinoBackupError.message(
+                    "备份包缺图片：\(cover.fileName)")
+            }
+            let safeName = (cover.fileName as NSString)
+                .lastPathComponent
+            try reader.extract(
+                entry,
+                to: staging.appendingPathComponent(safeName),
+                progress: extractProgress)
+        }
+        let avatarInfos = decoded.customAvatars ?? []
+        if !avatarInfos.isEmpty {
+            try FileManager.default.createDirectory(
+                at: stagingAvatars,
+                withIntermediateDirectories: true)
+            for avatar in avatarInfos {
+                guard let entry = reader.entry(
+                        named: "Avatars/\(avatar.fileName)")
+                else {
+                    throw KinoBackupError.message(
+                        "备份包缺头像：\(avatar.fileName)")
+                }
+                let safeName = (avatar.fileName as NSString)
+                    .lastPathComponent
+                try reader.extract(
+                    entry,
+                    to: stagingAvatars
+                        .appendingPathComponent(safeName),
+                    progress: extractProgress)
+            }
+        }
+        reporter.report(0.55, phase: "解包中")
+        return decoded
     }
 
     /// 清单引用对数（导出质检/导入前质检共用）：
@@ -427,117 +578,11 @@ extension LibraryStore {
             manifest = try await Task.detached(
                 priority: .userInitiated
             ) {
-                let reader: ZipStoredReader
-                do {
-                    reader = try ZipStoredReader(url: url)
-                } catch {
-                    // 兜底：纯 JSON 清单（无封面）也认。
-                    // 质检 = 清单能解码 + 标识/版本对。
-                    if let data = try? Data(contentsOf: url),
-                       let decoded = try? JSONDecoder().decode(
-                           KinoBackupManifest.self, from: data),
-                       decoded.magic
-                           == KinoBackupManifest.magicValue,
-                       decoded.formatVersion
-                           <= KinoBackupManifest.currentFormatVersion {
-                        reporter.report(0.30, phase: "质检中")
-                        return decoded
-                    }
-                    throw error
-                }
-                guard let manifestEntry = reader.entry(
-                        named: "manifest.json") else {
-                    throw KinoBackupError.message(
-                        "这不是 Noir 备份包（缺 manifest.json）")
-                }
-                let manifestData = try reader.data(for: manifestEntry)
-                let decoded = try JSONDecoder().decode(
-                    KinoBackupManifest.self, from: manifestData)
-                guard decoded.magic
-                        == KinoBackupManifest.magicValue else {
-                    throw KinoBackupError.message(
-                        "这不是 Noir 备份包（标识不匹配）")
-                }
-                guard decoded.formatVersion
-                        <= KinoBackupManifest.currentFormatVersion
-                else {
-                    throw KinoBackupError.message(
-                        "备份包版本太新，请先升级 Noir 再导入")
-                }
-                // 导入前质检：逐文件 CRC + 清单引用对数，
-                // 全过才解包。坏包在这里拦住，现有片库
-                // 一根汗毛都不动。
-                do {
-                    try reader.verifyAll { verified, total in
-                        let fraction = total > 0
-                            ? Double(verified) / Double(total) : 1
-                        reporter.report(
-                            0.30 * fraction, phase: "质检中")
-                    }
-                    try Self.verifyManifestReferences(
-                        decoded, reader: reader)
-                } catch {
-                    throw KinoBackupError.message(
-                        "导入前质检没通过："
-                        + error.localizedDescription
-                        + "。现有片库没有动，请换一份备份包再试。")
-                }
-                // 解包到暂存目录（后台流式，逐块进度）。
-                try FileManager.default.createDirectory(
-                    at: staging, withIntermediateDirectories: true)
-                let extractTotal = decoded.covers.reduce(UInt64(0)) {
-                        $0 + UInt64(max($1.size, 0))
-                    } + (decoded.customAvatars ?? []).reduce(
-                        UInt64(0)) { $0 + UInt64(max($1.size, 0)) }
-                var extracted: UInt64 = 0
-                func extractProgress(_ chunk: UInt64) {
-                    extracted += chunk
-                    let fraction = extractTotal > 0
-                        ? Double(extracted) / Double(extractTotal)
-                        : 1
-                    reporter.report(
-                        0.30 + 0.25 * min(fraction, 1),
-                        phase: "解包中")
-                }
-                for cover in decoded.covers {
-                    guard let entry = reader.entry(
-                            named: "Covers/\(cover.fileName)")
-                    else {
-                        // 质检已保证存在；走到这里说明包在
-                        // 质检后被换掉，按坏包处理。
-                        throw KinoBackupError.message(
-                            "备份包缺图片：\(cover.fileName)")
-                    }
-                    let safeName = (cover.fileName as NSString)
-                        .lastPathComponent
-                    try reader.extract(
-                        entry,
-                        to: staging.appendingPathComponent(safeName),
-                        progress: extractProgress)
-                }
-                let avatarInfos = decoded.customAvatars ?? []
-                if !avatarInfos.isEmpty {
-                    try FileManager.default.createDirectory(
-                        at: stagingAvatars,
-                        withIntermediateDirectories: true)
-                    for avatar in avatarInfos {
-                        guard let entry = reader.entry(
-                                named: "Avatars/\(avatar.fileName)")
-                        else {
-                            throw KinoBackupError.message(
-                                "备份包缺头像：\(avatar.fileName)")
-                        }
-                        let safeName = (avatar.fileName as NSString)
-                            .lastPathComponent
-                        try reader.extract(
-                            entry,
-                            to: stagingAvatars
-                                .appendingPathComponent(safeName),
-                            progress: extractProgress)
-                    }
-                }
-                reporter.report(0.55, phase: "解包中")
-                return decoded
+                try Self.performImportQCAndExtract(
+                    url: url,
+                    staging: staging,
+                    stagingAvatars: stagingAvatars,
+                    reporter: reporter)
             }.value
         } catch {
             backupProgressPhase = ""
