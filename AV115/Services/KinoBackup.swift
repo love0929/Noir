@@ -111,6 +111,16 @@ struct ZipStoredWriter {
     /// 36000 张剧照约 5GB，旧版写到 4GB（进度约 79%）
     /// 就失败/闪退，ZIP64 是唯一不丢图的做法。
     let useZip64: Bool
+    /// 已处理字节回调（算 CRC 一遍 + 写入一遍都计，
+    /// manifest 内存数据计一遍）：调用方据此把打包
+    /// 进度绑到真实字节工作量，逐块上报不跳数。
+    var onBytesProcessed: ((UInt64) -> Void)?
+    private var processedBytes: UInt64 = 0
+
+    private mutating func reportProcessed(_ count: Int) {
+        processedBytes += UInt64(count)
+        onBytesProcessed?(processedBytes)
+    }
 
     init(url: URL, useZip64: Bool = false) throws {
         self.useZip64 = useZip64
@@ -184,6 +194,7 @@ struct ZipStoredWriter {
                              size: UInt64(data.count),
                              dosTime: dosTime, dosDate: dosDate)
         try write(data)
+        reportProcessed(data.count)
         central.append(CentralEntry(
             name: name, crc: crc, size: UInt64(data.count),
             localOffset: localOffset, dosTime: dosTime, dosDate: dosDate))
@@ -211,6 +222,7 @@ struct ZipStoredWriter {
             }
             guard let chunk, !chunk.isEmpty else { break }
             crc = ZipCRC32.update(crc, data: chunk)
+            reportProcessed(chunk.count)
         }
         let (dosTime, dosDate) = Self.dosDateTime(modifiedAt)
         let localOffset = offset
@@ -225,6 +237,7 @@ struct ZipStoredWriter {
             }
             guard let chunk, !chunk.isEmpty else { break }
             try write(chunk)
+            reportProcessed(chunk.count)
             written += Int64(chunk.count)
         }
         guard written == size else {
@@ -277,6 +290,8 @@ struct ZipStoredWriter {
             try write(record)
             try write(nameData)
             if !extra.isEmpty { try write(extra) }
+            reportProcessed(record.count + nameData.count
+                            + extra.count)
         }
         let centralSize = offset - centralStart
         if useZip64 {
@@ -293,12 +308,14 @@ struct ZipStoredWriter {
             eocd64.appendUInt64(centralSize)
             eocd64.appendUInt64(centralStart)
             try write(eocd64)
+            reportProcessed(eocd64.count)
             var locator = Data()
             locator.appendUInt32(0x0706_4B50)
             locator.appendUInt32(0)
             locator.appendUInt64(eocd64Offset)
             locator.appendUInt32(1)      // 总 disk 数
             try write(locator)
+            reportProcessed(locator.count)
         }
         var end = Data()
         end.appendUInt32(0x0605_4B50)
@@ -314,6 +331,7 @@ struct ZipStoredWriter {
                                   : UInt32(centralStart))
         end.appendUInt16(0)
         try write(end)
+        reportProcessed(end.count)
         try handle.close()
     }
 }
@@ -331,6 +349,7 @@ struct ZipStoredReader {
 
     let url: URL
     let entries: [Entry]
+    let fileSize: UInt64
     private let entriesByName: [String: Entry]
 
     init(url: URL) throws {
@@ -338,6 +357,7 @@ struct ZipStoredReader {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let fileSize = try handle.seekToEnd()
+        self.fileSize = fileSize
         guard fileSize >= 22 else {
             throw KinoBackupError.message(
                 "这不是 Noir 备份包（文件太小）")
@@ -475,6 +495,80 @@ struct ZipStoredReader {
         return entry.localOffset + 30 + nameLength + extraLength
     }
 
+
+    /// 全包质检（2.9.4）：逐条目核对 local header
+    /// 文件名与中央目录一致、数据区不越界、stored
+    /// 方式、逐块 CRC 与目录记录一致；重名条目直接
+    /// 判坏（清单引用会歧义）。只读不改包。进度按
+    /// 已验字节 / 全部条目字节逐块上报。
+    /// 返回全部条目字节总数。
+    @discardableResult
+    func verifyAll(
+        progress: ((UInt64, UInt64) -> Void)? = nil
+    ) throws -> UInt64 {
+        var seenNames = Set<String>()
+        for entry in entries {
+            guard seenNames.insert(entry.name).inserted else {
+                throw KinoBackupError.message(
+                    "备份包已损坏（条目重名：\(entry.name)）")
+            }
+            guard entry.method == 0 else {
+                throw KinoBackupError.message(
+                    "备份包用了不支持的压缩方式，请用 Noir 重新导出")
+            }
+        }
+        let totalBytes = entries.reduce(UInt64(0)) { $0 + $1.size }
+        var verifiedBytes: UInt64 = 0
+        progress?(0, totalBytes)
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        for entry in entries {
+            let start = try dataOffset(of: entry, handle: handle)
+            // local header 里的文件名必须与中央目录一致，
+            // 防止目录被改过指向别的数据。
+            try handle.seek(toOffset: entry.localOffset + 30)
+            let nameLength = entry.name.utf8.count
+            guard let nameData = try handle.read(
+                    upToCount: nameLength),
+                  nameData.count == nameLength,
+                  String(decoding: nameData, as: UTF8.self)
+                    == entry.name else {
+                throw KinoBackupError.message(
+                    "备份包已损坏（条目名不一致：\(entry.name)）")
+            }
+            guard start <= fileSize,
+                  entry.size <= fileSize - start else {
+                throw KinoBackupError.message(
+                    "备份包已损坏（数据越界：\(entry.name)）")
+            }
+            try handle.seek(toOffset: start)
+            var remaining = Int64(entry.size)
+            var crc: UInt32 = 0
+            while remaining > 0 {
+                let chunkSize = Int(min(remaining, 1 << 20))
+                let chunk = try autoreleasepool {
+                    try handle.read(upToCount: chunkSize)
+                }
+                guard let chunk, !chunk.isEmpty else {
+                    throw KinoBackupError.message(
+                        "备份包已损坏（数据不完整：\(entry.name)）")
+                }
+                crc = ZipCRC32.update(crc, data: chunk)
+                remaining -= Int64(chunk.count)
+                verifiedBytes += UInt64(chunk.count)
+                progress?(verifiedBytes, totalBytes)
+            }
+            guard crc == entry.crc else {
+                throw KinoBackupError.message(
+                    "备份包校验失败（\(entry.name)），文件可能已损坏")
+            }
+            if entry.size == 0 {
+                progress?(verifiedBytes, totalBytes)
+            }
+        }
+        return totalBytes
+    }
+
     /// 读小文件进内存（manifest.json），带 CRC 校验。
     func data(for entry: Entry) throws -> Data {
         guard entry.method == 0 else {
@@ -506,7 +600,10 @@ struct ZipStoredReader {
     }
 
     /// 流式解出到目标文件（封面用），带 CRC 校验。
-    func extract(_ entry: Entry, to destination: URL) throws {
+    func extract(
+        _ entry: Entry, to destination: URL,
+        progress: ((UInt64) -> Void)? = nil
+    ) throws {
         guard entry.method == 0 else {
             throw KinoBackupError.message(
                 "备份包用了不支持的压缩方式，请用 Noir 重新导出")
@@ -534,6 +631,7 @@ struct ZipStoredReader {
                 crc = ZipCRC32.update(crc, data: chunk)
                 try writeHandle.write(contentsOf: chunk)
                 remaining -= Int64(chunk.count)
+                progress?(UInt64(chunk.count))
             }
             try writeHandle.close()
         } catch {

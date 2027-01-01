@@ -565,40 +565,29 @@ struct PosterCell: View, Equatable {
                             .padding(6)
                     }
                 }
-                .overlay(alignment: .topLeading) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        if let stillCount = entry.metadata?
-                            .stillURLs?.count, stillCount > 0 {
-                            Text("剧照 \(stillCount)")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(
-                                    Color(red: 0.04, green: 0.52,
-                                          blue: 1.0)))
-                        }
-                        if entry.hasSubtitles {
-                            Text("字幕")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(
-                                    Color.orange))
-                        }
-                    }
-                    .padding(6)
-                }
                 .overlay(alignment: .bottom) {
                     if let fraction = progress?.fraction {
                         PlaybackProgressBar(fraction: fraction)
                     }
                 }
-            Text(entry.code)
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
+            // 番号后气泡（2.9.4）：蓝实底「预览图N」+
+            // 红实底「字幕」，与番号同字号、垂直对齐，
+            // 不再压封面。窄格塞不下时气泡整行落到
+            // 番号下方左对齐，字号不缩。
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 4) {
+                    codeText
+                    previewBadge
+                    subtitleBadge
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    codeText
+                    HStack(alignment: .center, spacing: 4) {
+                        previewBadge
+                        subtitleBadge
+                    }
+                }
+            }
             Text(entry.displayTitle)
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
@@ -612,6 +601,44 @@ struct PosterCell: View, Equatable {
         // 才触发）。contentShape 锁定矩形热区，图片本身
         // 在 CachedImageView 里关触摸，只作展示。
         .contentShape(Rectangle())
+    }
+
+    private var codeText: some View {
+        Text(entry.code)
+            .font(.system(size: 15, weight: .bold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .fixedSize()
+    }
+
+    @ViewBuilder
+    private var previewBadge: some View {
+        if entry.previewImageCount > 0 {
+            Text("预览图\(entry.previewImageCount)")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(
+                    Color(red: 0, green: 0.478, blue: 1.0)))
+        }
+    }
+
+    @ViewBuilder
+    private var subtitleBadge: some View {
+        if entry.hasSubtitles {
+            Text("字幕")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(
+                    Color(red: 1.0, green: 0.176, blue: 0.333)))
+        }
     }
 
     private var ratingText: String? {
@@ -705,7 +732,13 @@ struct TagCapsuleGrid: View {
         } + genreGroups.map { group in
             TagCapsuleItem(
                 value: group.value, entries: group.entries,
-                kind: .genre, moveMode: .none,
+                kind: group.value == LibraryEntry.previewTagName
+                    ? .preview
+                    : group.value == LibraryEntry.noPreviewTagName
+                        ? .noPreview
+                        : group.value == LibraryEntry.subtitleTagName
+                            ? .subtitle : .genre,
+                moveMode: .none,
                 sortKey: "genre:\(group.value)")
         }
     }
@@ -782,37 +815,36 @@ struct TagCapsuleView: View {
     let count: Int
     let kind: Kind
 
-    enum Kind { case mkv, iso, merged, genre }
+    enum Kind { case mkv, iso, merged, preview, noPreview, subtitle, genre }
 
     var body: some View {
         let dark = colorScheme == .dark
         let background: Color
         let foreground: Color
+        // 置顶六标签全实底（2.9.4 定色，深浅色同色）：
+        // MKV 绿、ISO 紫、合并条目珊瑚橘、有预览图蓝、
+        // 无预览图樱花粉黑字、有字幕红。普通类型标签
+        // 保持原灰底玻璃样式不变。
         switch kind {
         case .mkv:
-            background = dark
-                ? Color(red: 0.07, green: 0.23, blue: 0.36)
-                : Color(red: 0.86, green: 0.93, blue: 1.0)
-            foreground = dark
-                ? Color(red: 0.39, green: 0.71, blue: 1.0)
-                : Color(red: 0, green: 0.44, blue: 0.89)
+            background = Color(red: 0.157, green: 0.722, blue: 0.294)
+            foreground = .white
         case .iso:
-            background = dark
-                ? Color(red: 0.24, green: 0.12, blue: 0.32)
-                : Color(red: 0.94, green: 0.89, blue: 1.0)
-            foreground = dark
-                ? Color(red: 0.82, green: 0.55, blue: 1.0)
-                : Color(red: 0.54, green: 0.27, blue: 0.67)
+            background = Color(red: 0.686, green: 0.322, blue: 0.871)
+            foreground = .white
         case .merged:
-            background = dark
-                ? Color(red: 0.36, green: 0.20, blue: 0.04)
-                : Color(red: 1.0, green: 0.93, blue: 0.82)
-            foreground = dark
-                ? Color(red: 1.0, green: 0.65, blue: 0.25)
-                : Color(red: 0.85, green: 0.45, blue: 0)
+            background = Color(red: 1.0, green: 0.42, blue: 0.29)
+            foreground = .white
+        case .preview:
+            background = Color(red: 0, green: 0.478, blue: 1.0)
+            foreground = .white
+        case .noPreview:
+            background = Color(red: 1.0, green: 0.561, blue: 0.686)
+            foreground = .black
+        case .subtitle:
+            background = Color(red: 1.0, green: 0.176, blue: 0.333)
+            foreground = .white
         case .genre:
-            // 浅色浅灰实底：首页与标签页底板都是纯白，
-            // 白胶囊会隐形只剩文字飘着。
             background = dark
                 ? Color(red: 0.17, green: 0.17, blue: 0.18)
                 : Color(uiColor: .systemGray6)
@@ -835,11 +867,24 @@ struct TagCapsuleView: View {
         .padding(.horizontal, 8)
         .frame(maxWidth: .infinity)
         .frame(height: 52)
-        // 玻璃胶囊底 + 极淡的原色染色：MKV/ISO/类型
-        // 靠文字色与淡染色区分，等宽等高不变。
-        .background(background.opacity(0.45), in: Capsule())
-        .liquidGlass(in: Capsule())
+        .background(
+            kind == .genre ? background.opacity(0.45) : background,
+            in: Capsule())
+        .modifier(TagGlassModifier(enabled: kind == .genre))
         .contentShape(Capsule())
+    }
+}
+
+/// 普通类型标签保留液态玻璃，置顶实底标签不叠
+/// 玻璃材质，颜色纯实底不被染色冲淡。
+private struct TagGlassModifier: ViewModifier {
+    let enabled: Bool
+    func body(content: Content) -> some View {
+        if enabled {
+            content.liquidGlass(in: Capsule())
+        } else {
+            content
+        }
     }
 }
 
