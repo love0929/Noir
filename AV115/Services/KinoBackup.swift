@@ -97,8 +97,8 @@ struct ZipStoredWriter {
     private struct CentralEntry {
         var name: String
         var crc: UInt32
-        var size: UInt32
-        var localOffset: UInt32
+        var size: UInt64
+        var localOffset: UInt64
         var dosTime: UInt16
         var dosDate: UInt16
     }
@@ -106,8 +106,14 @@ struct ZipStoredWriter {
     private let handle: FileHandle
     private var offset: UInt64 = 0
     private var central: [CentralEntry] = []
+    /// 包预计超过 ZIP32 的 4GB/条目数上限时启用 ZIP64；
+    /// 小包保持旧格式，旧版 Noir 也能导入大包以外的包。
+    /// 36000 张剧照约 5GB，旧版写到 4GB（进度约 79%）
+    /// 就失败/闪退，ZIP64 是唯一不丢图的做法。
+    let useZip64: Bool
 
-    init(url: URL) throws {
+    init(url: URL, useZip64: Bool = false) throws {
+        self.useZip64 = useZip64
         FileManager.default.createFile(atPath: url.path, contents: nil)
         handle = try FileHandle(forWritingTo: url)
     }
@@ -115,9 +121,9 @@ struct ZipStoredWriter {
     private mutating func write(_ data: Data) throws {
         try handle.write(contentsOf: data)
         offset += UInt64(data.count)
-        if offset > UInt64(UInt32.max) {
+        if !useZip64, offset > UInt64(UInt32.max) {
             throw KinoBackupError.message(
-                "备份包超过 4GB，暂不支持，请先清理封面缓存再导出")
+                "备份包超过 4GB，导出失败，请重试")
         }
     }
 
@@ -138,23 +144,32 @@ struct ZipStoredWriter {
     }
 
     private mutating func writeLocalHeader(
-        name: String, crc: UInt32, size: UInt32,
+        name: String, crc: UInt32, size: UInt64,
         dosTime: UInt16, dosDate: UInt16) throws {
         let nameData = Data(name.utf8)
+        var extra = Data()
+        if useZip64 {
+            // ZIP64 extra：未压缩大小 + 压缩大小（stored 相同）。
+            extra.appendUInt16(0x0001)
+            extra.appendUInt16(16)
+            extra.appendUInt64(size)
+            extra.appendUInt64(size)
+        }
         var header = Data()
         header.appendUInt32(0x0403_4B50)
-        header.appendUInt16(20)          // version needed
+        header.appendUInt16(useZip64 ? 45 : 20)
         header.appendUInt16(0x0800)      // UTF-8 文件名
         header.appendUInt16(0)           // stored
         header.appendUInt16(dosTime)
         header.appendUInt16(dosDate)
         header.appendUInt32(crc)
-        header.appendUInt32(size)
-        header.appendUInt32(size)
+        header.appendUInt32(useZip64 ? 0xFFFF_FFFF : UInt32(size))
+        header.appendUInt32(useZip64 ? 0xFFFF_FFFF : UInt32(size))
         header.appendUInt16(UInt16(nameData.count))
-        header.appendUInt16(0)           // extra
+        header.appendUInt16(UInt16(extra.count))
         try write(header)
         try write(nameData)
+        if !extra.isEmpty { try write(extra) }
     }
 
     /// 写入内存数据（manifest.json 用）。
@@ -164,13 +179,13 @@ struct ZipStoredWriter {
         }
         let crc = ZipCRC32.update(0, data: data)
         let (dosTime, dosDate) = Self.dosDateTime(modifiedAt)
-        let localOffset = UInt32(offset)
+        let localOffset = offset
         try writeLocalHeader(name: name, crc: crc,
-                             size: UInt32(data.count),
+                             size: UInt64(data.count),
                              dosTime: dosTime, dosDate: dosDate)
         try write(data)
         central.append(CentralEntry(
-            name: name, crc: crc, size: UInt32(data.count),
+            name: name, crc: crc, size: UInt64(data.count),
             localOffset: localOffset, dosTime: dosTime, dosDate: dosDate))
     }
 
@@ -187,19 +202,28 @@ struct ZipStoredWriter {
         var crc: UInt32 = 0
         let readHandle = try FileHandle(forReadingFrom: url)
         defer { try? readHandle.close() }
-        while let chunk = try readHandle.read(upToCount: 1 << 20),
-              !chunk.isEmpty {
+        // 每块读完立即释放：后台任务没有 runloop 排空
+        // autoreleasepool，几万张图的分块 Data 会一直
+        // 堆在内存里直到被系统杀掉（闪退）。
+        while true {
+            let chunk = try autoreleasepool {
+                try readHandle.read(upToCount: 1 << 20)
+            }
+            guard let chunk, !chunk.isEmpty else { break }
             crc = ZipCRC32.update(crc, data: chunk)
         }
         let (dosTime, dosDate) = Self.dosDateTime(modifiedAt)
-        let localOffset = UInt32(offset)
+        let localOffset = offset
         try writeLocalHeader(name: name, crc: crc,
-                             size: UInt32(size),
+                             size: UInt64(size),
                              dosTime: dosTime, dosDate: dosDate)
         try readHandle.seek(toOffset: 0)
         var written: Int64 = 0
-        while let chunk = try readHandle.read(upToCount: 1 << 20),
-              !chunk.isEmpty {
+        while true {
+            let chunk = try autoreleasepool {
+                try readHandle.read(upToCount: 1 << 20)
+            }
+            guard let chunk, !chunk.isEmpty else { break }
             try write(chunk)
             written += Int64(chunk.count)
         }
@@ -208,48 +232,86 @@ struct ZipStoredWriter {
                 "导出时封面文件发生变化，请重试")
         }
         central.append(CentralEntry(
-            name: name, crc: crc, size: UInt32(size),
+            name: name, crc: crc, size: UInt64(size),
             localOffset: localOffset, dosTime: dosTime, dosDate: dosDate))
     }
 
     mutating func finish() throws {
-        guard central.count <= 65_000 else {
+        if !useZip64, central.count > 65_000 {
             throw KinoBackupError.message(
-                "封面数量过多（超过 65000 张），暂不支持打包")
+                "封面数量过多，导出失败，请重试")
         }
         let centralStart = offset
         for entry in central {
             let nameData = Data(entry.name.utf8)
+            var extra = Data()
+            if useZip64 {
+                // ZIP64 extra 顺序：未压缩、压缩、local 偏移。
+                extra.appendUInt16(0x0001)
+                extra.appendUInt16(24)
+                extra.appendUInt64(entry.size)
+                extra.appendUInt64(entry.size)
+                extra.appendUInt64(entry.localOffset)
+            }
             var record = Data()
             record.appendUInt32(0x0201_4B50)
-            record.appendUInt16(20)      // version made by
-            record.appendUInt16(20)      // version needed
+            record.appendUInt16(useZip64 ? 45 : 20)
+            record.appendUInt16(useZip64 ? 45 : 20)
             record.appendUInt16(0x0800)
             record.appendUInt16(0)
             record.appendUInt16(entry.dosTime)
             record.appendUInt16(entry.dosDate)
             record.appendUInt32(entry.crc)
-            record.appendUInt32(entry.size)
-            record.appendUInt32(entry.size)
+            record.appendUInt32(useZip64 ? 0xFFFF_FFFF
+                                          : UInt32(entry.size))
+            record.appendUInt32(useZip64 ? 0xFFFF_FFFF
+                                          : UInt32(entry.size))
             record.appendUInt16(UInt16(nameData.count))
-            record.appendUInt16(0)       // extra
+            record.appendUInt16(UInt16(extra.count))
             record.appendUInt16(0)       // comment
             record.appendUInt16(0)       // disk number
             record.appendUInt16(0)       // internal attrs
             record.appendUInt32(0)       // external attrs
-            record.appendUInt32(entry.localOffset)
+            record.appendUInt32(useZip64 ? 0xFFFF_FFFF
+                                          : UInt32(entry.localOffset))
             try write(record)
             try write(nameData)
+            if !extra.isEmpty { try write(extra) }
         }
         let centralSize = offset - centralStart
+        if useZip64 {
+            let eocd64Offset = offset
+            var eocd64 = Data()
+            eocd64.appendUInt32(0x0606_4B50)
+            eocd64.appendUInt64(44)      // 本记录剩余字节数
+            eocd64.appendUInt16(45)      // version made by
+            eocd64.appendUInt16(45)      // version needed
+            eocd64.appendUInt32(0)       // disk
+            eocd64.appendUInt32(0)       // central 目录所在 disk
+            eocd64.appendUInt64(UInt64(central.count))
+            eocd64.appendUInt64(UInt64(central.count))
+            eocd64.appendUInt64(centralSize)
+            eocd64.appendUInt64(centralStart)
+            try write(eocd64)
+            var locator = Data()
+            locator.appendUInt32(0x0706_4B50)
+            locator.appendUInt32(0)
+            locator.appendUInt64(eocd64Offset)
+            locator.appendUInt32(1)      // 总 disk 数
+            try write(locator)
+        }
         var end = Data()
         end.appendUInt32(0x0605_4B50)
         end.appendUInt16(0)
         end.appendUInt16(0)
-        end.appendUInt16(UInt16(min(central.count, Int(UInt16.max))))
-        end.appendUInt16(UInt16(min(central.count, Int(UInt16.max))))
-        end.appendUInt32(UInt32(centralSize))
-        end.appendUInt32(UInt32(centralStart))
+        end.appendUInt16(useZip64 ? 0xFFFF
+            : UInt16(min(central.count, Int(UInt16.max))))
+        end.appendUInt16(useZip64 ? 0xFFFF
+            : UInt16(min(central.count, Int(UInt16.max))))
+        end.appendUInt32(useZip64 ? 0xFFFF_FFFF
+                                  : UInt32(centralSize))
+        end.appendUInt32(useZip64 ? 0xFFFF_FFFF
+                                  : UInt32(centralStart))
         end.appendUInt16(0)
         try write(end)
         try handle.close()
@@ -263,12 +325,13 @@ struct ZipStoredReader {
         var name: String
         var method: UInt16
         var crc: UInt32
-        var size: UInt32
-        var localOffset: UInt32
+        var size: UInt64
+        var localOffset: UInt64
     }
 
     let url: URL
     let entries: [Entry]
+    private let entriesByName: [String: Entry]
 
     init(url: URL) throws {
         self.url = url
@@ -299,9 +362,31 @@ struct ZipStoredReader {
             throw KinoBackupError.message(
                 "这不是 Noir 备份包（找不到包目录）")
         }
-        let count = Int(tail.uint16LE(at: eocd + 10))
-        let centralSize = Int(tail.uint32LE(at: eocd + 12))
-        let centralOffset = UInt64(tail.uint32LE(at: eocd + 16))
+        var count = Int(tail.uint16LE(at: eocd + 10))
+        var centralSize = Int(tail.uint32LE(at: eocd + 12))
+        var centralOffset = UInt64(tail.uint32LE(at: eocd + 16))
+        // ZIP64：经典 EOCD 字段饱和时，紧挨它前面是
+        // locator，指向 ZIP64 EOCD，真实值在那里。
+        // 旧 ZIP32 包不走这条，老包照常导入。
+        if count == 0xFFFF || centralSize == 0xFFFF_FFFF
+            || centralOffset == 0xFFFF_FFFF {
+            guard eocd >= 20,
+                  tail.uint32LE(at: eocd - 20) == 0x0706_4B50 else {
+                throw KinoBackupError.message(
+                    "备份包已损坏（找不到 ZIP64 目录）")
+            }
+            let eocd64Offset = tail.uint64LE(at: eocd - 20 + 8)
+            try handle.seek(toOffset: eocd64Offset)
+            guard let eocd64 = try handle.read(upToCount: 56),
+                  eocd64.count == 56,
+                  eocd64.uint32LE(at: 0) == 0x0606_4B50 else {
+                throw KinoBackupError.message(
+                    "备份包已损坏（ZIP64 目录异常）")
+            }
+            count = Int(eocd64.uint64LE(at: 32))
+            centralSize = Int(eocd64.uint64LE(at: 40))
+            centralOffset = eocd64.uint64LE(at: 48)
+        }
         guard centralOffset + UInt64(centralSize) <= fileSize else {
             throw KinoBackupError.message("备份包已损坏（目录越界）")
         }
@@ -319,33 +404,67 @@ struct ZipStoredReader {
             }
             let method = central.uint16LE(at: pos + 10)
             let crc = central.uint32LE(at: pos + 16)
-            let size = central.uint32LE(at: pos + 24)
+            var size = UInt64(central.uint32LE(at: pos + 24))
+            let compressedSize = central.uint32LE(at: pos + 20)
             let nameLength = Int(central.uint16LE(at: pos + 28))
             let extraLength = Int(central.uint16LE(at: pos + 30))
             let commentLength = Int(central.uint16LE(at: pos + 32))
-            let localOffset = central.uint32LE(at: pos + 42)
+            var localOffset = UInt64(central.uint32LE(at: pos + 42))
             let nameStart = pos + 46
-            guard nameStart + nameLength <= central.count else {
+            guard nameStart + nameLength + extraLength
+                    <= central.count else {
                 throw KinoBackupError.message("备份包已损坏（文件名越界）")
             }
             let name = String(
                 decoding: central[nameStart..<(nameStart + nameLength)],
                 as: UTF8.self)
+            // ZIP64 extra（tag 0x0001）：只为饱和字段按序
+            // 出现未压缩大小、压缩大小、local 偏移。
+            var extraPos = nameStart + nameLength
+            let extraEnd = extraPos + extraLength
+            while extraPos + 4 <= extraEnd {
+                let tag = central.uint16LE(at: extraPos)
+                let length = Int(central.uint16LE(at: extraPos + 2))
+                let valueStart = extraPos + 4
+                guard valueStart + length <= extraEnd else { break }
+                if tag == 0x0001 {
+                    var cursor = valueStart
+                    if size == 0xFFFF_FFFF, cursor + 8 <= valueStart + length {
+                        size = central.uint64LE(at: cursor)
+                        cursor += 8
+                    }
+                    if compressedSize == 0xFFFF_FFFF {
+                        cursor += 8
+                    }
+                    if localOffset == 0xFFFF_FFFF,
+                       cursor + 8 <= valueStart + length {
+                        localOffset = central.uint64LE(at: cursor)
+                    }
+                }
+                extraPos = valueStart + length
+            }
             parsed.append(Entry(name: name, method: method, crc: crc,
                                 size: size, localOffset: localOffset))
             pos = nameStart + nameLength + extraLength + commentLength
         }
         entries = parsed
+        // 几万张图逐张线性找条目是平方级，建名字索引。
+        var byName: [String: Entry] = [:]
+        byName.reserveCapacity(parsed.count)
+        for entry in parsed where byName[entry.name] == nil {
+            byName[entry.name] = entry
+        }
+        entriesByName = byName
     }
 
     func entry(named name: String) -> Entry? {
-        entries.first { $0.name == name }
+        entriesByName[name]
     }
 
     /// 定位条目数据区起点（跳过 local header）。
     private func dataOffset(of entry: Entry,
                             handle: FileHandle) throws -> UInt64 {
-        try handle.seek(toOffset: UInt64(entry.localOffset))
+        try handle.seek(toOffset: entry.localOffset)
         guard let header = try handle.read(upToCount: 30),
               header.count == 30,
               header.uint32LE(at: 0) == 0x0403_4B50 else {
@@ -353,7 +472,7 @@ struct ZipStoredReader {
         }
         let nameLength = UInt64(header.uint16LE(at: 26))
         let extraLength = UInt64(header.uint16LE(at: 28))
-        return UInt64(entry.localOffset) + 30 + nameLength + extraLength
+        return entry.localOffset + 30 + nameLength + extraLength
     }
 
     /// 读小文件进内存（manifest.json），带 CRC 校验。
@@ -366,17 +485,19 @@ struct ZipStoredReader {
         defer { try? handle.close() }
         try handle.seek(toOffset: try dataOffset(of: entry, handle: handle))
         var result = Data()
-        var remaining = Int(entry.size)
+        var remaining = Int64(entry.size)
         var crc: UInt32 = 0
         while remaining > 0 {
-            let chunkSize = min(remaining, 1 << 20)
-            guard let chunk = try handle.read(upToCount: chunkSize),
-                  !chunk.isEmpty else {
+            let chunkSize = Int(min(remaining, 1 << 20))
+            let chunk = try autoreleasepool {
+                try handle.read(upToCount: chunkSize)
+            }
+            guard let chunk, !chunk.isEmpty else {
                 throw KinoBackupError.message("备份包已损坏（数据不完整）")
             }
             crc = ZipCRC32.update(crc, data: chunk)
             result.append(chunk)
-            remaining -= chunk.count
+            remaining -= Int64(chunk.count)
         }
         guard crc == entry.crc else {
             throw KinoBackupError.message("备份包校验失败，文件可能已损坏")
@@ -397,19 +518,22 @@ struct ZipStoredReader {
         FileManager.default.createFile(
             atPath: destination.path, contents: nil)
         let writeHandle = try FileHandle(forWritingTo: destination)
-        var remaining = Int(entry.size)
+        var remaining = Int64(entry.size)
         var crc: UInt32 = 0
         do {
             while remaining > 0 {
-                let chunkSize = min(remaining, 1 << 20)
-                guard let chunk = try readHandle.read(
-                        upToCount: chunkSize), !chunk.isEmpty else {
+                let chunkSize = Int(min(remaining, 1 << 20))
+                // 每块立即释放，几万张图导入不堆内存。
+                let chunk = try autoreleasepool {
+                    try readHandle.read(upToCount: chunkSize)
+                }
+                guard let chunk, !chunk.isEmpty else {
                     throw KinoBackupError.message(
                         "备份包已损坏（数据不完整）")
                 }
                 crc = ZipCRC32.update(crc, data: chunk)
                 try writeHandle.write(contentsOf: chunk)
-                remaining -= chunk.count
+                remaining -= Int64(chunk.count)
             }
             try writeHandle.close()
         } catch {
@@ -449,5 +573,15 @@ extension Data {
             | (UInt32(self[index + 1]) << 8)
             | (UInt32(self[index + 2]) << 16)
             | (UInt32(self[index + 3]) << 24)
+    }
+
+    mutating func appendUInt64(_ value: UInt64) {
+        appendUInt32(UInt32(value & 0xFFFF_FFFF))
+        appendUInt32(UInt32(value >> 32))
+    }
+
+    func uint64LE(at index: Int) -> UInt64 {
+        UInt64(uint32LE(at: index))
+            | (UInt64(uint32LE(at: index + 4)) << 32)
     }
 }

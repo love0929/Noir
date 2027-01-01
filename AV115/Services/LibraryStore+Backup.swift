@@ -112,12 +112,20 @@ extension LibraryStore {
             .appendingPathComponent(fileName)
         try? FileManager.default.removeItem(at: destination)
 
-        // 打包（可能近 1GB 封面）放后台流式拷贝，不卡界面。
+        // 打包放后台流式拷贝，不卡界面。图片总字节数
+        // 接近 ZIP32 的 4GB 上限或条目数接近上限时
+        // 启用 ZIP64（36000 张剧照约 5GB，旧版写到
+        // 4GB、进度约 79% 就失败）；小包保持旧格式。
         let coverFiles = covers
         let customAvatarFiles = avatarFiles
+        let imageBytes = coverFiles.reduce(Int64(0)) { $0 + $1.size }
+            + customAvatarFiles.reduce(Int64(0)) { $0 + $1.size }
+        let useZip64 = imageBytes > 4_000_000_000
+            || coverFiles.count + customAvatarFiles.count > 60_000
         try await Task.detached(priority: .userInitiated) {
             let manifestData = try JSONEncoder().encode(manifest)
-            var writer = try ZipStoredWriter(url: destination)
+            var writer = try ZipStoredWriter(
+                url: destination, useZip64: useZip64)
             try writer.add(name: "manifest.json", data: manifestData,
                            modifiedAt: manifest.exportedAt)
             for (index, cover) in coverFiles.enumerated() {
@@ -143,6 +151,7 @@ extension LibraryStore {
             atPath: destination.path))?[.size] as? NSNumber
         let sizeText = ByteCountFormatter.string(
             fromByteCount: size?.int64Value ?? 0, countStyle: .file)
+        backupProgress = 1
         backupStatusText = "备份包已生成：\(entries.count) 部影片、"
             + "\(covers.count) 张封面、"
             + "\(avatarFiles.count) 张自定义头像，\(sizeText)。"
@@ -239,7 +248,7 @@ extension LibraryStore {
                 at: staging, withIntermediateDirectories: true)
             for (index, cover) in decoded.covers.enumerated() {
                 if index % 50 == 0, !decoded.covers.isEmpty {
-                    let value = 0.05 + 0.94 * Double(index) / Double(decoded.covers.count)
+                    let value = 0.05 + 0.50 * Double(index) / Double(decoded.covers.count)
                     Task { @MainActor [weak self] in self?.backupProgress = value }
                 }
                 guard let entry = reader.entry(
@@ -286,7 +295,7 @@ extension LibraryStore {
         var restoredCovers = 0
         for (index, cover) in manifest.covers.enumerated() {
             if index % 100 == 0, !manifest.covers.isEmpty {
-                backupProgress = 0.1 + 0.85 * Double(index) / Double(manifest.covers.count)
+                backupProgress = 0.60 + 0.38 * Double(index) / Double(manifest.covers.count)
             }
             let safeName = (cover.fileName as NSString).lastPathComponent
             let staged = staging.appendingPathComponent(safeName)
