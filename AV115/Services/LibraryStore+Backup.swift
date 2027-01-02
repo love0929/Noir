@@ -52,7 +52,7 @@ final class BackupProgressReporter: @unchecked Sendable {
 }
 
 /// 导出结果计数（实际写入包内的条目/图片当场数）。
-private struct BackupExportOutcome {
+struct BackupExportOutcome {
     var filmCount: Int
     var imageCount: Int
     var coverCount: Int
@@ -349,9 +349,10 @@ extension LibraryStore {
                 performers += 1
             }
         }
-        let packageBytes = (try? FileManager.default
-            .attributesOfItem(atPath: destination.path))?
-            [.size] as? NSNumber
+        let packageAttrs = try? FileManager.default
+            .attributesOfItem(atPath: destination.path)
+        let packageBytes = (packageAttrs?[.size]
+            as? NSNumber)?.int64Value ?? 0
         return BackupExportOutcome(
             filmCount: backupEntries.count,
             imageCount: covers.count + avatarFiles.count,
@@ -359,7 +360,7 @@ extension LibraryStore {
             avatarCount: avatarFiles.count,
             actresses: actresses,
             performers: performers,
-            packageBytes: packageBytes?.int64Value ?? 0)
+            packageBytes: packageBytes)
     }
 
     /// 导入后台实作：导入前质检（逐文件 CRC + 清单
@@ -796,7 +797,7 @@ extension LibraryStore {
     /// split 身份。组内按文件签名排序定谁保留原身份，
     /// 条目顺序变化不影响分配；文件不变则多次导出
     /// 派生 ID 稳定，重复导入按精确 ID 对上不重复建。
-    static func entriesWithUniqueBackupIDs(
+    nonisolated static func entriesWithUniqueBackupIDs(
         _ source: [LibraryEntry]
     ) -> [LibraryEntry] {
         let signatures = source.map {
@@ -846,7 +847,7 @@ extension LibraryStore {
     /// 拆分条目确定性身份：番号 + 排序后文件去重键
     /// 的 FNV-1a 哈希（不用随机种子 Hasher，跨启动
     /// 跨设备结果一致）。
-    private static func splitBackupEntryID(
+    private nonisolated static func splitBackupEntryID(
         code: String, files: [VideoFile]
     ) -> String {
         var hash: UInt64 = 14695981039346656037
@@ -861,7 +862,7 @@ extension LibraryStore {
                      count: max(0, 16 - hex.count)) + hex
     }
 
-    private static func backupFileSignature(
+    private nonisolated static func backupFileSignature(
         _ files: [VideoFile]
     ) -> String {
         files.map { $0.dedupeKey }.sorted()
@@ -872,7 +873,7 @@ extension LibraryStore {
     /// 封面键随 id 变（主封面/竖版/115/帧四种键），
     /// 把旧键封面文件以新键再放一份进包，恢复后拆分
     /// 兄弟封面与手机上显示一致。目标键已有文件不加。
-    private static func coverFilesWithSplitAliases(
+    private nonisolated static func coverFilesWithSplitAliases(
         _ covers: [(key: String, url: URL,
                     size: Int64, modifiedAt: Date?)],
         originalEntries: [LibraryEntry],
