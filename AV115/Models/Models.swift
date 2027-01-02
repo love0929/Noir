@@ -328,13 +328,14 @@ struct LibraryEntry: Identifiable, Codable, Equatable {
     /// 「有字幕」标签名（类型分类胶囊与海报角标共用）。
     static let subtitleTagName = "有字幕"
 
-    /// 「有预览图 / 无预览图」标签名（2.9.4 类型分类
-    /// 置顶标签；列表气泡只显示有预览图时的张数）。
+    /// 「有预览图 / 无预览图」标签名（2.9.6 类型分类
+    /// 置顶实色标签；封面气泡只显示有预览图时的张数）。
     static let previewTagName = "有预览图"
     static let noPreviewTagName = "无预览图"
 
     /// 预览图张数：刮削存下的剧照引用数（本地文件
-    /// 引用 stillfile: 与远程 URL 都算已刮到）。
+    /// 随封面缓存目录进备份）。气泡、标签计数、列表
+    /// 筛选共用这一个口径，数字与点进去的列表对账。
     var previewImageCount: Int {
         metadata?.stillURLs?.count ?? 0
     }

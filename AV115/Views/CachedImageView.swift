@@ -73,18 +73,7 @@ enum CoverImageLoader {
         cache.object(forKey: key as NSString)
     }
 
-    /// 启动预加载开关决定内存缓存上限：开时放大到
-    /// 160MB/1600 张，预加载的封面留得住、滑动直接
-    /// 命中；关时恢复 48MB/400 张的原上限。NSCache
-    /// 仍有硬上限，系统内存紧张自动回收，不会爆内存。
-    static func setPreloadEnabled(_ enabled: Bool) {
-        cache.totalCostLimit = enabled
-            ? 160 * 1024 * 1024 : 48 * 1024 * 1024
-        cache.countLimit = enabled ? 1600 : 400
-    }
-
-    /// 与 CachedImageView 完全一致的内存键拼法，
-    /// 预加载暖的正是格子显示时读的那一份。
+    /// 封面内存键拼法（格子显示与详情共用同一份）。
     static func coverMemoryKey(cacheKey: String,
                                urlString: String?,
                                maxPixelDimension: CGFloat,

@@ -565,37 +565,52 @@ struct PosterCell: View, Equatable {
                             .padding(6)
                     }
                 }
+                // 预览图/字幕气泡贴封面最下方内侧横向
+                // 并排（2.9.6 定版）：蓝实色「预览图N」、
+                // 红实色「字幕」，都没有不显示。气泡只
+                // overlay 在封面上，不占番号行位置，长
+                // 文件名格子不会被撑爆叠字。
+                .overlay(alignment: .bottomLeading) {
+                    HStack(spacing: 5) {
+                        if entry.previewImageCount > 0 {
+                            Text("预览图\(entry.previewImageCount)")
+                                .font(.system(size: 12,
+                                              weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(
+                                    Color(red: 0, green: 0.48,
+                                          blue: 1)))
+                        }
+                        if entry.hasSubtitles {
+                            Text("字幕")
+                                .font(.system(size: 12,
+                                              weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(
+                                    Color(red: 1, green: 0.18,
+                                          blue: 0.33)))
+                        }
+                    }
+                    .padding(7)
+                }
                 .overlay(alignment: .bottom) {
                     if let fraction = progress?.fraction {
                         PlaybackProgressBar(fraction: fraction)
                     }
                 }
-            // 番号后气泡（2.9.5 定版）：蓝实底「预览图N」+
-            // 红实底「字幕」，与番号同字号、垂直对齐，
-            // 不再压封面。一个气泡时恒跟在番号后同一行，
-            // 番号太长截断让位、气泡不掉行；两个气泡时
-            // 气泡整行落到番号下方。番号绝不 fixedSize：
-            // 长文件名番号会把格子撑爆、封面标题叠到
-            // 相邻格（2.9.4 真机回归，2.9.3 是截断的）。
-            if hasPreviewBadge && entry.hasSubtitles {
-                codeText
-                HStack(alignment: .center, spacing: 4) {
-                    previewBadge
-                    subtitleBadge
-                }
-            } else {
-                HStack(alignment: .center, spacing: 4) {
-                    codeText
-                    previewBadge
-                    subtitleBadge
-                }
-            }
+            Text(entry.code)
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
             Text(entry.displayTitle)
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -605,53 +620,6 @@ struct PosterCell: View, Equatable {
         // 才触发）。contentShape 锁定矩形热区，图片本身
         // 在 CachedImageView 里关触摸，只作展示。
         .contentShape(Rectangle())
-    }
-
-    private var hasPreviewBadge: Bool {
-        entry.previewImageCount > 0
-    }
-
-    /// 番号一行截断（省略号），宽度只占格子剩余空间：
-    /// 气泡 fixedSize 优先，番号让位，格子宽度不变。
-    private var codeText: some View {
-        Text(entry.code)
-            .font(.system(size: 15, weight: .bold))
-            .foregroundStyle(.primary)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder
-    private var previewBadge: some View {
-        if entry.previewImageCount > 0 {
-            Text("预览图\(entry.previewImageCount)")
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-                .fixedSize()
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
-                .background(Capsule().fill(
-                    Color(red: 0, green: 0.478, blue: 1.0)))
-                .layoutPriority(1)
-        }
-    }
-
-    @ViewBuilder
-    private var subtitleBadge: some View {
-        if entry.hasSubtitles {
-            Text("字幕")
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-                .fixedSize()
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
-                .background(Capsule().fill(
-                    Color(red: 1.0, green: 0.176, blue: 0.333)))
-                .layoutPriority(1)
-        }
     }
 
     private var ratingText: String? {
@@ -828,36 +796,39 @@ struct TagCapsuleView: View {
     let count: Int
     let kind: Kind
 
-    enum Kind { case mkv, iso, merged, preview, noPreview, subtitle, genre }
+    enum Kind {
+        case mkv, iso, merged, preview, noPreview, subtitle, genre
+        /// 六个置顶标签实色底（2.9.6 定版色值），
+        /// 普通类型标签保持 2.9.3 灰底玻璃。
+        var isSolid: Bool { self != .genre }
+    }
 
     var body: some View {
         let dark = colorScheme == .dark
         let background: Color
         let foreground: Color
-        // 置顶六标签全实底（2.9.4 定色，深浅色同色）：
-        // MKV 绿、ISO 紫、合并条目珊瑚橘、有预览图蓝、
-        // 无预览图樱花粉黑字、有字幕红。普通类型标签
-        // 保持原灰底玻璃样式不变。
         switch kind {
         case .mkv:
-            background = Color(red: 0.157, green: 0.722, blue: 0.294)
+            background = Color(red: 0.16, green: 0.72, blue: 0.29)
             foreground = .white
         case .iso:
-            background = Color(red: 0.686, green: 0.322, blue: 0.871)
+            background = Color(red: 0.69, green: 0.32, blue: 0.87)
             foreground = .white
         case .merged:
-            background = Color(red: 1.0, green: 0.42, blue: 0.29)
+            background = Color(red: 1, green: 0.42, blue: 0.29)
             foreground = .white
         case .preview:
-            background = Color(red: 0, green: 0.478, blue: 1.0)
+            background = Color(red: 0, green: 0.48, blue: 1)
             foreground = .white
         case .noPreview:
-            background = Color(red: 1.0, green: 0.561, blue: 0.686)
+            background = Color(red: 1, green: 0.56, blue: 0.67)
             foreground = .black
         case .subtitle:
-            background = Color(red: 1.0, green: 0.176, blue: 0.333)
+            background = Color(red: 1, green: 0.18, blue: 0.33)
             foreground = .white
         case .genre:
+            // 浅色浅灰实底：首页与标签页底板都是纯白，
+            // 白胶囊会隐形只剩文字飘着。
             background = dark
                 ? Color(red: 0.17, green: 0.17, blue: 0.18)
                 : Color(uiColor: .systemGray6)
@@ -880,16 +851,17 @@ struct TagCapsuleView: View {
         .padding(.horizontal, 8)
         .frame(maxWidth: .infinity)
         .frame(height: 52)
+        // 六个置顶标签实色底不透不玻璃；普通类型
+        // 标签保持 2.9.3 玻璃胶囊 + 淡染色。
         .background(
-            kind == .genre ? background.opacity(0.45) : background,
+            kind.isSolid ? background : background.opacity(0.45),
             in: Capsule())
-        .modifier(TagGlassModifier(enabled: kind == .genre))
+        .modifier(TagGlassModifier(enabled: !kind.isSolid))
         .contentShape(Capsule())
     }
 }
 
-/// 普通类型标签保留液态玻璃，置顶实底标签不叠
-/// 玻璃材质，颜色纯实底不被染色冲淡。
+/// 普通类型标签的液态玻璃层（实色标签不用）。
 private struct TagGlassModifier: ViewModifier {
     let enabled: Bool
     func body(content: Content) -> some View {

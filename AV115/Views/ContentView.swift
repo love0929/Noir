@@ -87,10 +87,11 @@ struct ContentView: View {
             guard url.pathExtension.lowercased() == "kinobackup"
             else { return }
             Task {
+                // 先切到设置页，导入进度胶囊/完成卡可见。
+                store.selectedTab = 3
                 do {
                     _ = try await store.importBackupPackage(
                         from: url, mode: .merge)
-                    store.selectedTab = 3
                 } catch {
                     store.errorMessage =
                         "备份包导入失败：\(error.localizedDescription)"
@@ -871,11 +872,6 @@ struct SettingsView: View {
     @AppStorage("scrapeSource") private var scrapeSource = "apiFirst"
     @AppStorage("followDeviceOrientationV2")
     private var followDeviceOrientation = true
-    /// 启动预加载开关（默认开）：开时打开 App 就
-    /// 提前备好列表与封面，关时滑到哪加载哪。
-    /// 拨动即时生效，方便开关各测一次。
-    @AppStorage(LibraryStore.startupPreloadKey)
-    private var startupPreloadEnabled = true
     /// 隐私与安全五开关：App 上锁默认关，
     /// 四个操作验证默认开。改任一开关先过面容/锁屏
     /// 密码验证，取消/失败开关原样不动。
@@ -1158,6 +1154,13 @@ struct SettingsView: View {
         .animation(AppAnimation.standard, value: coverUsage.count)
         .animation(AppAnimation.standard, value: javDBLoggedIn)
         .task { await refreshJavDBState() }
+        .onAppear { cacheRefreshTick += 1 }
+        .onChange(of: store.isBackupWorking) { working in
+            // 导入/导出结束后重数封面缓存：此前只在页面
+            // 首次创建时数一次，导入完仍显示导入前的
+            // 0 张（设置页在 TabView 里不重建）。
+            if !working { cacheRefreshTick += 1 }
+        }
         .task(id: cacheRefreshTick) {
             // 目录枚举+逐文件取大小放后台：此前在 body 同步执行，
             // 封面越多每次渲染卡得越久（设置页在 TabView 里，
@@ -1168,7 +1171,46 @@ struct SettingsView: View {
             coverUsage = usage
         }
         .overlay {
-            if let completion = store.backupCompletion {
+            if store.isBackupWorking {
+                // 进度胶囊（2.9.6 定版）：小号、导入导出
+                // 统一大小、无底版方框，标题+胶囊+阶段
+                // 直接浮在页面上。蓝色填充宽度与百分比
+                // 严格一致；百分比用等宽数字、单层文本，
+                // 不重影不叠字。
+                VStack(spacing: 12) {
+                    Text(store.backupProgressTitle)
+                        .font(.system(size: 15, weight: .semibold))
+                    ZStack {
+                        Capsule()
+                            .fill(Color.secondary.opacity(0.25))
+                        GeometryReader { geometry in
+                            Capsule()
+                                .fill(Color(red: 0, green: 0.48,
+                                            blue: 1))
+                                .frame(width: geometry.size.width
+                                    * min(max(
+                                        store.backupProgress, 0), 1))
+                        }
+                        Text("\(Int((min(max(store.backupProgress, 0), 1) * 100).rounded()))%")
+                            .font(.system(size: 22, weight: .bold,
+                                          design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.35),
+                                    radius: 2, y: 1)
+                    }
+                    .frame(width: 280, height: 44)
+                    .clipShape(Capsule())
+                    if !store.backupProgressPhase.isEmpty {
+                        Text(store.backupProgressPhase)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black.opacity(0.35))
+                .ignoresSafeArea()
+            } else if let completion = store.backupCompletion {
                 // 完成卡：真实计数 + 质检结论。导出点
                 // 「好」后接着弹分享面板存文件。
                 VStack(spacing: 10) {
@@ -1193,62 +1235,14 @@ struct SettingsView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .padding(.top, 6)
                 }
                 .padding(28)
-                .frame(maxWidth: 340)
                 .background(.regularMaterial,
                             in: RoundedRectangle(cornerRadius: 24))
                 .padding(40)
-            } else if store.isBackupWorking {
-                // 胶囊大字进度：百分比绑真实工作量，
-                // 阶段文字与实际阶段一致（打包/质检/
-                // 解包/合并/写入封面/建立索引）。
-                VStack(spacing: 14) {
-                    Text(store.backupProgressTitle).font(.headline)
-                    // 填充宽度严格等于百分比（2.9.5 修：
-                    // 旧版最小宽度 84=胶囊高度，低百分比
-                    // 蓝色变成一个圆球、宽度与数字对不上）。
-                    // 用矩形填充 + 胶囊裁剪，低百分比也是
-                    // 一条贴左的蓝色带；数字压在蓝色上变白、
-                    // 在底色上保持主色，始终可读。
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color.secondary.opacity(0.18))
-                        Rectangle()
-                            .fill(Color.accentColor)
-                            .frame(width: 260 * min(max(
-                                store.backupProgress, 0), 1))
-                        Text("\(min(99, max(1, Int(store.backupProgress * 100))))%")
-                            .font(.system(size: 40, weight: .bold,
-                                          design: .rounded))
-                            .foregroundStyle(.primary)
-                            .frame(width: 260)
-                        Text("\(min(99, max(1, Int(store.backupProgress * 100))))%")
-                            .font(.system(size: 40, weight: .bold,
-                                          design: .rounded))
-                            .foregroundStyle(.white)
-                            .frame(width: 260)
-                            .mask(alignment: .leading) {
-                                Rectangle().frame(
-                                    width: 260 * min(max(
-                                        store.backupProgress, 0), 1))
-                            }
-                    }
-                    .clipShape(Capsule())
-                    .frame(width: 260, height: 84)
-                    .animation(.linear(duration: 0.15),
-                               value: store.backupProgress)
-                    if !store.backupProgressPhase.isEmpty {
-                        Text(store.backupProgressPhase)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(24)
-                .background(.regularMaterial,
-                            in: RoundedRectangle(cornerRadius: 24))
-                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black.opacity(0.35))
+                .ignoresSafeArea()
             }
         }
         .sheet(isPresented: $showBackupImporter) {
@@ -1265,7 +1259,9 @@ struct SettingsView: View {
             }
         }
         .sheet(isPresented: $showBackupShare, onDismiss: {
-            exportedBackupURL = nil
+            if !store.backupStatusText.isEmpty {
+                backupResultMessage = store.backupStatusText
+            }
         }) {
             if let exportedBackupURL {
                 ActivityShareView(items: [exportedBackupURL])
@@ -1421,6 +1417,11 @@ struct SettingsView: View {
                     do {
                         exportedBackupURL =
                             try await store.exportBackupPackage()
+                        // 先看完成卡（真实计数+质检通过），
+                        // 点「好」再弹分享面板存文件。
+                        if store.backupCompletion == nil {
+                            showBackupShare = true
+                        }
                     } catch {
                         backupResultMessage =
                             "导出失败：\(error.localizedDescription)"
@@ -1505,23 +1506,6 @@ struct SettingsView: View {
             title: "缓存管理", icon: "internaldrive.fill",
             iconColor: .pink,
             footer: "清理封面缓存只删封面图片，影片信息保留，封面下次打开按需重新下载（需开 VPN）；清理播放缓存只清播放进度与继续观看，不影响影片库。两个清理先二次确认，「隐私与安全」里对应验证开关打开时还需验证面容或锁屏密码。") {
-            HStack(spacing: 12) {
-                SettingsIcon(systemImage: "bolt.fill",
-                             color: .yellow)
-                Text("启动预加载")
-                    .font(.system(size: 15))
-                    .foregroundStyle(.primary)
-                Spacer()
-                Toggle("", isOn: $startupPreloadEnabled)
-                    .labelsHidden()
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 52)
-            .hitRect()
-            .onChange(of: startupPreloadEnabled) { enabled in
-                store.setStartupPreloadEnabled(enabled)
-            }
-            SettingsDivider()
             SettingsRow(
                 icon: "photo.stack", iconColor: .pink,
                 title: "封面缓存",
@@ -1703,7 +1687,7 @@ struct SettingsView: View {
 
 extension SettingsView {
     /// 关于页版本（2.0 全新 UI）。
-    static var versionText: String { "v2.9.5" }
+    static var versionText: String { "v2.9.6" }
 }
 
 // MARK: - 设置行组件
