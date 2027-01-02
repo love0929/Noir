@@ -110,7 +110,16 @@ final class LibraryStore: ObservableObject {
     }
     /// 演员档案（分类 + 自定义头像），按演员名键控，
     /// 持久化在本地缓存并随备份同步。
-    @Published var actressProfiles: [String: ActressProfile] = [:]
+    @Published var actressProfiles: [String: ActressProfile] = [:] {
+        // 档案分类决定无预览图口径与演员页名单：任何
+        // 档案变化（改分类、导入同步档案、编辑头像）
+        // 都 bump 版本让分组缓存失效、数字实时重算。
+        // 2.9.8 导入时档案在合并后才同步且不 bump，
+        // 合并期间算出的分组缓存（档案未到、全按默认
+        // 女优）一直沿用，无预览图虚高到全部无预览图
+        // 部数（真机 2068）。didSet 统一兜住所有路径。
+        didSet { entriesVersion += 1 }
+    }
     /// 多女主待选主演员队列：刮削到双/多女主时
     /// 逐个排队弹窗，用户选定或跳过后出队。
     @Published var pendingLeadChoices: [LeadActressChoice] = []
@@ -1419,8 +1428,8 @@ final class LibraryStore: ObservableObject {
     /// 标签（2.9.8 六个置顶标签的后三个）：有预览图按
     /// 全部条目计数（含未归类）；无预览图只数女优影片
     /// ——主演分类归属在女优分类（与演员页同一来源：
-    /// effectiveCategoryActress + 档案分类，未选过分类
-    /// 默认女优）且无预览图，女演员与无分类演员的影片
+    /// effectiveCategoryActress + 档案分类，只认明确
+    /// 选过女优的，未选过分类不算）且无预览图，女演员与无分类演员的影片
     /// 不进，计数与点进去的列表同一份 entries、同源
     /// 对账；有字幕按全部条目。三个恒显示（哪怕 0 部），
     /// 顺序固定排在格式三标签之后。同名刮削标签让位给
@@ -1456,8 +1465,17 @@ final class LibraryStore: ObservableObject {
         let noPreviewActressOnly = entries.filter { entry in
             guard !entry.hasPreviewImages,
                   let actress = entry.effectiveCategoryActress,
-                  !actress.isEmpty else { return false }
-            return actressCategory(for: actress) == .actress
+                  !actress.isEmpty,
+                  // 只认明确选过女优分类的：女演员不进，
+                  // 没选过分类（无档案或档案未选）也不进，
+                  // 不再默认算女优（2.9.9）。改分类经
+                  // setActressCategory 置 categoryChosen，
+                  // 数字随档案 didSet bump 实时变。
+                  let profile = actressProfiles[actress],
+                  profile.categoryChosen,
+                  profile.category == .actress
+            else { return false }
+            return true
         }
         let withPreview = entries.filter { $0.hasPreviewImages }
         // 倒序插入，最终顺序：有预览图、无预览图、有字幕。
