@@ -121,7 +121,7 @@ extension LibraryStore {
             magic: KinoBackupManifest.magicValue,
             formatVersion: KinoBackupManifest.currentFormatVersion,
             exportedAt: Date(),
-            appVersion: "2.9.6",
+            appVersion: "2.9.7",
             entries: backupEntries,
             unrecognizedFiles: unrecognizedFiles,
             uncategorizedFolders: uncategorizedFolders,
@@ -261,13 +261,25 @@ extension LibraryStore {
             + "\(imageCount) 张图片，\(sizeText)。"
             + "请在分享面板选「存储到文件」存到手机本地，"
             + "或发给另一台设备导入。"
+        // 本地封面目录为空却有影片时明说：包里没有
+        // 封面，导入另一台设备封面要重新下载，不许
+        // 当成完整备份假报（2.9.7）。
+        let exportCoverNote = expectedEntries > 0
+            && expectedCovers == 0
+            ? " · 注意：本地无封面文件，包内不含封面"
+            : ""
+        if !exportCoverNote.isEmpty {
+            backupStatusText += "注意：本地封面目录为空，"
+                + "备份包内没有封面文件。"
+        }
         backupCompletion = BackupCompletionInfo(
             title: "导出完成",
             countsLine: "\(expectedEntries)部影片 · "
                 + "\(imageCount)张图片",
             actressLine: "女优\(actressCounts.actresses)位 · "
                 + "女演员\(actressCounts.performers)位",
-            detailLine: "质检通过 · \(sizeText)")
+            detailLine: "质检通过 · \(sizeText)"
+                + exportCoverNote)
         return destination
     }
 
@@ -476,6 +488,9 @@ extension LibraryStore {
         reporter.report(0.75, phase: "写入封面中")
         backupProgressPhase = "写入封面中"
         var restoredCovers = 0
+        var skippedExistingCovers = 0
+        var missingStagedCovers = 0
+        var failedCovers = 0
         for (index, cover) in manifest.covers.enumerated() {
             if index % 50 == 0 {
                 if !manifest.covers.isEmpty {
@@ -489,16 +504,22 @@ extension LibraryStore {
             let safeName = (cover.fileName as NSString).lastPathComponent
             let staged = staging.appendingPathComponent(safeName)
             guard FileManager.default.fileExists(
-                atPath: staged.path) else { continue }
+                atPath: staged.path) else {
+                missingStagedCovers += 1
+                continue
+            }
             if let localDate = CoverCache.shared.coverModifiedAt(
                     for: cover.key),
                let backupDate = cover.modifiedAt,
                backupDate <= localDate {
+                skippedExistingCovers += 1
                 continue
             }
             if CoverCache.shared.restoreCoverFile(
                 from: staged, code: cover.key) {
                 restoredCovers += 1
+            } else {
+                failedCovers += 1
             }
         }
         // 拆分条目封面补齐：旧备份封面只有番号键，
@@ -551,6 +572,21 @@ extension LibraryStore {
                 + CoverCache.shared.customAvatarCount()
         }.value
         let actressCounts = currentActressCounts()
+        // 封面对账：包内封面 = 写入 + 本地已有跳过 +
+        // 解包缺失 + 写入失败，任何一张没落盘都明说，
+        // 不许静默假装成功（2.9.7）。
+        var coverNote = ""
+        if manifest.covers.isEmpty, !entries.isEmpty {
+            coverNote = "注意：备份包内没有封面文件，"
+                + "封面将按需重新下载。"
+        } else if missingStagedCovers > 0 || failedCovers > 0 {
+            coverNote = "注意：包内封面 \(manifest.covers.count) 张，"
+                + "写入 \(restoredCovers) 张，"
+                + "本地已有跳过 \(skippedExistingCovers) 张，"
+                + "解包缺失 \(missingStagedCovers) 张，"
+                + "写入失败 \(failedCovers) 张，"
+                + "没落盘的封面将按需重新下载。"
+        }
         var result = "导入完成，质检通过："
             + "\(entries.count)部影片 · \(imageCount)张图片，"
             + "女优\(actressCounts.actresses)位 · "
@@ -562,6 +598,9 @@ extension LibraryStore {
                 + "\(profileSummary.restoredAvatars) 张"
         }
         result += "。"
+        if !coverNote.isEmpty {
+            result += coverNote
+        }
         if profileSummary.skipped > 0 {
             result += "\(profileSummary.skipped) 位演员的头像文件"
                 + "缺失或损坏，已跳过，本地原分类与头像保留。"
@@ -579,7 +618,8 @@ extension LibraryStore {
                 + "女演员\(actressCounts.performers)位",
             detailLine: "质检通过 · 新增\(summary.added)部"
                 + " · 合并补全\(summary.merged)部"
-                + " · 写入封面\(restoredCovers)张")
+                + " · 写入封面\(restoredCovers)张"
+                + (coverNote.isEmpty ? "" : " · " + coverNote))
         return result
     }
 

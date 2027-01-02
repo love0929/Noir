@@ -1155,6 +1155,11 @@ struct SettingsView: View {
         .animation(AppAnimation.standard, value: javDBLoggedIn)
         .task { await refreshJavDBState() }
         .onAppear { cacheRefreshTick += 1 }
+        .onChange(of: store.coverRevision) { _ in
+            // 封面落盘/清理后重数：设置页在 TabView 里
+            // 不重建，只靠 onAppear 会显示旧的 0 张。
+            cacheRefreshTick += 1
+        }
         .onChange(of: store.isBackupWorking) { working in
             // 导入/导出结束后重数封面缓存：此前只在页面
             // 首次创建时数一次，导入完仍显示导入前的
@@ -1687,7 +1692,7 @@ struct SettingsView: View {
 
 extension SettingsView {
     /// 关于页版本（2.0 全新 UI）。
-    static var versionText: String { "v2.9.6" }
+    static var versionText: String { "v2.9.7" }
 }
 
 // MARK: - 设置行组件

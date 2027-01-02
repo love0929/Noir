@@ -67,7 +67,7 @@ enum CoverImageLoader {
     /// 解码/下载并发上限：此前每个格子一个 .userInitiated
     /// detached 任务无上限并发，滚动时几十张图同时读盘解码
     /// 抢 CPU，主线程按键跟着卡。限 4 并发排队。
-    private static let limiter = ImageLoadLimiter(permits: 4)
+    private static let limiter = ImageLoadLimiter(permits: 6)
 
     static func memoryImage(forKey key: String) -> UIImage? {
         cache.object(forKey: key as NSString)
@@ -112,7 +112,7 @@ enum CoverImageLoader {
         if let existing = claimInFlight(forKey: memoryKey) {
             return await existing.value
         }
-        let task = Task.detached(priority: .utility) {
+        let task = Task.detached(priority: .userInitiated) {
             () -> UIImage? in
             await limiter.acquire()
             defer { Task { await limiter.release() } }

@@ -522,7 +522,7 @@ struct LibraryView: View {
 
 // MARK: - 海报卡
 
-/// 海报卡：竖版 2:3 格、圆角、右下评分角标、底部进度条；
+/// 海报卡：竖版 2:3 格、圆角、右上评分角标、底部进度条；
 /// 竖版正面封面填满格子（无竖版图裁发售封面右半正面），
 /// 不留大黑边。下方番号粗体 + 标题次色两行。横滑与网格共用。
 struct PosterCell: View, Equatable {
@@ -548,54 +548,83 @@ struct PosterCell: View, Equatable {
                 .cornerRadius(10)
                 // 不加逐格阴影：网格滚动时每格一次离屏渲染，
                 // 是海报墙掉帧的常见来源；圆角+底色已足够分层。
-                .overlay(alignment: .bottomTrailing) {
+                // 评分右上角、文件数左上角，都贴死封面
+                // 上边、外侧角跟随封面 R 角（圆角 10），
+                // 不悬空（2.9.7 定版）。
+                .overlay(alignment: .topTrailing) {
                     if let rating = ratingText {
-                        RatingBadge(text: rating).padding(6)
+                        Text(rating)
+                            .font(.system(size: 13,
+                                          weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                Color.black.opacity(0.58),
+                                in: UnevenRoundedRectangle(
+                                    topLeadingRadius: 0,
+                                    bottomLeadingRadius: 10,
+                                    bottomTrailingRadius: 0,
+                                    topTrailingRadius: 10,
+                                    style: .continuous))
                     }
                 }
-                .overlay(alignment: .topTrailing) {
+                .overlay(alignment: .topLeading) {
                     if entry.files.count > 1 {
                         Text("\(entry.files.count) 文件")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(
-                                Color.orange.opacity(0.9)))
-                            .padding(6)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                Color.orange.opacity(0.9),
+                                in: UnevenRoundedRectangle(
+                                    topLeadingRadius: 10,
+                                    bottomLeadingRadius: 0,
+                                    bottomTrailingRadius: 10,
+                                    topTrailingRadius: 0,
+                                    style: .continuous))
                     }
                 }
-                // 预览图/字幕气泡贴封面最下方内侧横向
-                // 并排（2.9.6 定版）：蓝实色「预览图N」、
-                // 红实色「字幕」，都没有不显示。气泡只
-                // overlay 在封面上，不占番号行位置，长
-                // 文件名格子不会被撑爆叠字。
+                // 预览图左下角、字幕右下角，都贴死封面
+                // 下边、底边齐平封面下边，外侧角跟随
+                // 封面 R 角（圆角 10），不悬空（2.9.7
+                // 定版）。气泡只 overlay 在封面上，不占
+                // 番号行位置，长文件名格子不会被撑爆。
                 .overlay(alignment: .bottomLeading) {
-                    HStack(spacing: 5) {
-                        if entry.previewImageCount > 0 {
-                            Text("预览图\(entry.previewImageCount)")
-                                .font(.system(size: 12,
-                                              weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Capsule().fill(
-                                    Color(red: 0, green: 0.48,
-                                          blue: 1)))
-                        }
-                        if entry.hasSubtitles {
-                            Text("字幕")
-                                .font(.system(size: 12,
-                                              weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Capsule().fill(
-                                    Color(red: 1, green: 0.18,
-                                          blue: 0.33)))
-                        }
+                    if entry.previewImageCount > 0 {
+                        Text("预览图\(entry.previewImageCount)")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                Color(red: 0, green: 0.48, blue: 1),
+                                in: UnevenRoundedRectangle(
+                                    topLeadingRadius: 0,
+                                    bottomLeadingRadius: 10,
+                                    bottomTrailingRadius: 0,
+                                    topTrailingRadius: 12,
+                                    style: .continuous))
                     }
-                    .padding(7)
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if entry.hasSubtitles {
+                        Text("字幕")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                Color(red: 1, green: 0.18,
+                                      blue: 0.33),
+                                in: UnevenRoundedRectangle(
+                                    topLeadingRadius: 12,
+                                    bottomLeadingRadius: 0,
+                                    bottomTrailingRadius: 10,
+                                    topTrailingRadius: 0,
+                                    style: .continuous))
+                    }
                 }
                 .overlay(alignment: .bottom) {
                     if let fraction = progress?.fraction {
@@ -798,70 +827,39 @@ struct TagCapsuleView: View {
 
     enum Kind {
         case mkv, iso, merged, preview, noPreview, subtitle, genre
-        /// 六个置顶标签实色底（2.9.6 定版色值），
-        /// 普通类型标签保持 2.9.3 灰底玻璃。
-        var isSolid: Bool { self != .genre }
     }
 
     var body: some View {
         let dark = colorScheme == .dark
-        let background: Color
-        let foreground: Color
-        switch kind {
-        case .mkv:
-            background = Color(red: 0.16, green: 0.72, blue: 0.29)
-            foreground = .white
-        case .iso:
-            background = Color(red: 0.69, green: 0.32, blue: 0.87)
-            foreground = .white
-        case .merged:
-            background = Color(red: 1, green: 0.42, blue: 0.29)
-            foreground = .white
-        case .preview:
-            background = Color(red: 0, green: 0.48, blue: 1)
-            foreground = .white
-        case .noPreview:
-            background = Color(red: 1, green: 0.56, blue: 0.67)
-            foreground = .black
-        case .subtitle:
-            background = Color(red: 1, green: 0.18, blue: 0.33)
-            foreground = .white
-        case .genre:
-            // 浅色浅灰实底：首页与标签页底板都是纯白，
-            // 白胶囊会隐形只剩文字飘着。
-            background = dark
-                ? Color(red: 0.17, green: 0.17, blue: 0.18)
-                : Color(uiColor: .systemGray6)
-            foreground = .primary
-        }
+        // 六个置顶标签与普通类型标签同一套样式
+        // （2.9.7 定版）：跟随系统深浅色，浅色浅灰、
+        // 深色深灰，不再实色。顺序/计数/去向不变，
+        // kind 只保留区分来源，不再决定颜色。
+        let background = dark
+            ? Color(red: 0.17, green: 0.17, blue: 0.18)
+            : Color(uiColor: .systemGray6)
         return HStack(spacing: 5) {
             Text(text)
-                .font(.system(size: 15,
-                              weight: kind == .genre
-                                  ? .medium : .bold))
+                .font(.system(size: 15, weight: .medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
             Text("\(count)")
                 .font(.system(size: 13))
-                .foregroundStyle(foreground.opacity(0.72))
+                .foregroundStyle(.primary.opacity(0.72))
                 .lineLimit(1)
                 .fixedSize()
         }
-        .foregroundStyle(foreground)
+        .foregroundStyle(.primary)
         .padding(.horizontal, 8)
         .frame(maxWidth: .infinity)
         .frame(height: 52)
-        // 六个置顶标签实色底不透不玻璃；普通类型
-        // 标签保持 2.9.3 玻璃胶囊 + 淡染色。
-        .background(
-            kind.isSolid ? background : background.opacity(0.45),
-            in: Capsule())
-        .modifier(TagGlassModifier(enabled: !kind.isSolid))
+        .background(background.opacity(0.45), in: Capsule())
+        .modifier(TagGlassModifier(enabled: true))
         .contentShape(Capsule())
     }
 }
 
-/// 普通类型标签的液态玻璃层（实色标签不用）。
+/// 类型标签的液态玻璃层（六个置顶标签与普通标签共用）。
 private struct TagGlassModifier: ViewModifier {
     let enabled: Bool
     func body(content: Content) -> some View {

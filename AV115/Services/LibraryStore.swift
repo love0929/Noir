@@ -4450,12 +4450,17 @@ final class CoverCache {
         guard let decoded = Self.decodeImagePayload(data) else {
             return false
         }
+        let target = fileURL(for: code)
         do {
-            try decoded.write(to: fileURL(for: code), options: .atomic)
-            return true
+            try decoded.write(to: target, options: .atomic)
         } catch {
-            return false
+            do {
+                try decoded.write(to: target)
+            } catch {
+                return false
+            }
         }
+        return FileManager.default.fileExists(atPath: target.path)
     }
 
     /// 只查文件是否存在（不读内容）：主线程批量判定时用，
@@ -4590,7 +4595,16 @@ final class CoverCache {
               let decoded = Self.decodeImagePayload(data) else {
             return nil
         }
-        try? decoded.write(to: fileURL(for: code), options: .atomic)
+        // 落盘必须验真：此前 try? 静默吞掉写入失败，
+        // 封面只进内存、退软件重进重新下载。原子写
+        // 失败直写重试一次，仍失败也返回数据供本次
+        // 显示，但本地缺失会在下次显示时重新下载落盘。
+        let target = fileURL(for: code)
+        do {
+            try decoded.write(to: target, options: .atomic)
+        } catch {
+            try? decoded.write(to: target)
+        }
         return decoded
     }
 
@@ -4679,24 +4693,34 @@ final class CoverCache {
         return attrs?[.modificationDate] as? Date
     }
 
-    /// 把备份包解出的封面文件落进缓存（校验是图片才收，
-    /// 覆盖同键旧图）。成功返回 true。
+    /// 把备份包解出的封面文件落进缓存（覆盖同键旧图），
+    /// 写完验文件真在本地才算成功。旧版封面文件可能是
+    /// JavDB CDN 的 XOR 包装字节原样落盘，导出打包时
+    /// 原样进包；此前这里只认明文图片头，包装封面被
+    /// 全部静默拒绝，导入完本地封面目录是空的、退软件
+    /// 重进只能重新下载（2.9.7 修：与 cachedData/store
+    /// 同口径，先解包再落盘）。
     @discardableResult
     func restoreCoverFile(from source: URL, code: String) -> Bool {
-        guard let head = try? FileHandle(forReadingFrom: source)
-                .read(upToCount: 16),
-              Self.isImageData(head) else { return false }
+        guard let raw = try? Data(contentsOf: source),
+              !raw.isEmpty,
+              let decoded = Self.decodeImagePayload(raw)
+        else { return false }
         let target = fileURL(for: code)
-        let fm = FileManager.default
         do {
-            if fm.fileExists(atPath: target.path) {
-                try fm.removeItem(at: target)
-            }
-            try fm.copyItem(at: source, to: target)
-            return true
+            try decoded.write(to: target, options: .atomic)
         } catch {
-            return false
+            // 原子写失败再直写一次，不静默放弃。
+            do {
+                try decoded.write(to: target)
+            } catch {
+                return false
+            }
         }
+        let size = (try? FileManager.default
+            .attributesOfItem(atPath: target.path))?[.size]
+            as? NSNumber
+        return (size?.int64Value ?? 0) == Int64(decoded.count)
     }
 
     func clear() {
