@@ -1427,11 +1427,13 @@ final class LibraryStore: ObservableObject {
     /// 每部影片按每个类型复制一遍再排序。置顶三个状态
     /// 标签（2.9.8 六个置顶标签的后三个）：有预览图按
     /// 全部条目计数（含未归类）；无预览图只数女优影片
-    /// ——主演分类归属在女优分类（与演员页同一来源：
-    /// effectiveCategoryActress + 档案分类，只认明确
-    /// 选过女优的，未选过分类不算）且无预览图，女演员与无分类演员的影片
-    /// 不进，计数与点进去的列表同一份 entries、同源
-    /// 对账；有字幕按全部条目。三个恒显示（哪怕 0 部），
+    /// ——直接取演员页女优 tab 的名单（actressGroups
+    /// 分组 + actressCategory 分类过滤，与演员页同一套
+    /// 判定：没选过分类的一律在女优名单，从女演员移
+    /// 过来的也在），只收其中无预览图（剧照）的影片；
+    /// 女演员名单与没归到任何演员名下的影片不进，
+    /// 计数与点进去的列表同一份 entries、同源对账；
+    /// 有字幕按全部条目。三个恒显示（哪怕 0 部），
     /// 顺序固定排在格式三标签之后。同名刮削标签让位给
     /// 状态口径，不混数。
     var genreGroups: [(value: String, entries: [LibraryEntry])] {
@@ -1462,21 +1464,26 @@ final class LibraryStore: ObservableObject {
                     : $0.value < $1.value
             }
         let subtitled = entries.filter { $0.hasSubtitles }
-        let noPreviewActressOnly = entries.filter { entry in
-            guard !entry.hasPreviewImages,
-                  let actress = entry.effectiveCategoryActress,
-                  !actress.isEmpty,
-                  // 只认明确选过女优分类的：女演员不进，
-                  // 没选过分类（无档案或档案未选）也不进，
-                  // 不再默认算女优（2.9.9）。改分类经
-                  // setActressCategory 置 categoryChosen，
-                  // 数字随档案 didSet bump 实时变。
-                  let profile = actressProfiles[actress],
-                  profile.categoryChosen,
-                  profile.category == .actress
-            else { return false }
-            return true
-        }
+        // 无预览图与演员页女优 tab 同源（2.9.10）：
+        // actressGroups 是演员页名单的分组来源（可见
+        // 条目按 effectiveCategoryActress 归组），
+        // actressCategory 是名单的分类过滤（档案分类，
+        // 无档案/未选过默认女优——演员页 rebuildPrepared
+        // 与 currentActressCounts 用的就是这套）。只取
+        // 女优名单名下无预览图的影片：从女演员移过来
+        // 的算，移回女演员不算；没归到任何演员名下的
+        // 条目不在任何分组里，天然不进。2.9.9 只认
+        // categoryChosen 把名单里绝大多数人排除在外
+        // （真机只剩 5 部），是收太严；2.9.8 口径本身
+        // 接近名单，但导入同步档案不 bump 缓存失效，
+        // 数字虚高（真机 2068）。本版名单口径 +
+        // 2.9.9 的档案 didSet bump 一起，改分类/导入
+        // 同步后数字实时重算。条目只归一个演员分组，
+        // 不会重复计数。
+        let noPreviewActressOnly = actressGroups
+            .filter { actressCategory(for: $0.value) == .actress }
+            .flatMap { $0.entries }
+            .filter { !$0.hasPreviewImages }
         let withPreview = entries.filter { $0.hasPreviewImages }
         // 倒序插入，最终顺序：有预览图、无预览图、有字幕。
         value.insert((value: LibraryEntry.subtitleTagName,
