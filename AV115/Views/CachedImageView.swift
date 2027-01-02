@@ -64,16 +64,32 @@ enum CoverImageLoader {
     }()
     private static let lock = NSLock()
     private static var inFlight: [String: Task<UIImage?, Never>] = [:]
-    /// 解码/下载并发上限：此前每个格子一个 .userInitiated
-    /// detached 任务无上限并发，滚动时几十张图同时读盘解码
-    /// 抢 CPU，主线程按键跟着卡。限 4 并发排队。
+    /// 解码/下载并发上限（2.9.8 流畅度）：可见格子与
+    /// 启动预载分两条通道。可见通道 6 并发、优先级高，
+    /// 滑动到哪封面先出哪；预载通道只给 2 并发慢慢暖，
+    /// 不再和可见格子共用一条 FIFO 队列——此前预载把
+    /// 全库封面排进同一队列，滑动时可见封面排在几千张
+    /// 预载后面等，显示慢、不跟手。两条通道合计仍有
+    /// 上限，不会几十张同时解码抢 CPU。
     private static let limiter = ImageLoadLimiter(permits: 6)
+    private static let preloadLimiter = ImageLoadLimiter(permits: 2)
 
     static func memoryImage(forKey key: String) -> UIImage? {
         cache.object(forKey: key as NSString)
     }
 
-    /// 封面内存键拼法（格子显示与详情共用同一份）。
+    /// 启动预加载开关决定内存缓存上限：开时放大到
+    /// 160MB/1600 张，预加载的封面留得住、滑动直接
+    /// 命中；关时恢复 48MB/400 张的原上限。NSCache
+    /// 仍有硬上限，系统内存紧张自动回收，不会爆内存。
+    static func setPreloadEnabled(_ enabled: Bool) {
+        cache.totalCostLimit = enabled
+            ? 160 * 1024 * 1024 : 48 * 1024 * 1024
+        cache.countLimit = enabled ? 1600 : 400
+    }
+
+    /// 与 CachedImageView 完全一致的内存键拼法，
+    /// 预加载暖的正是格子显示时读的那一份。
     static func coverMemoryKey(cacheKey: String,
                                urlString: String?,
                                maxPixelDimension: CGFloat,
@@ -105,17 +121,20 @@ enum CoverImageLoader {
     /// 结果写入内存缓存。cacheKey 为磁盘缓存键。
     static func load(memoryKey: String, cacheKey: String,
                      urlString: String?, maxPixelDimension: CGFloat,
-                     cropRightHalf: Bool) async -> UIImage? {
+                     cropRightHalf: Bool,
+                     background: Bool = false) async -> UIImage? {
         if let hit = memoryImage(forKey: memoryKey) { return hit }
         // NSLock 不在 async 上下文直接 lock/unlock（noasync），
         // 临界区抽同步小函数。
         if let existing = claimInFlight(forKey: memoryKey) {
             return await existing.value
         }
-        let task = Task.detached(priority: .userInitiated) {
-            () -> UIImage? in
-            await limiter.acquire()
-            defer { Task { await limiter.release() } }
+        let gate = background ? preloadLimiter : limiter
+        let task = Task.detached(
+            priority: background ? .utility : .userInitiated
+        ) { () -> UIImage? in
+            await gate.acquire()
+            defer { Task { await gate.release() } }
             if Task.isCancelled { return nil }
             var data = CoverCache.shared.cachedData(for: cacheKey)
             if data == nil, let urlString, !urlString.isEmpty {

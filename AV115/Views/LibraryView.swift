@@ -550,7 +550,7 @@ struct PosterCell: View, Equatable {
                 // 是海报墙掉帧的常见来源；圆角+底色已足够分层。
                 // 评分右上角、文件数左上角，都贴死封面
                 // 上边、外侧角跟随封面 R 角（圆角 10），
-                // 不悬空（2.9.7 定版）。
+                // 不悬空（2.9.8 定版）。
                 .overlay(alignment: .topTrailing) {
                     if let rating = ratingText {
                         Text(rating)
@@ -588,7 +588,7 @@ struct PosterCell: View, Equatable {
                 }
                 // 预览图左下角、字幕右下角，都贴死封面
                 // 下边、底边齐平封面下边，外侧角跟随
-                // 封面 R 角（圆角 10），不悬空（2.9.7
+                // 封面 R 角（圆角 10），不悬空（2.9.8
                 // 定版）。气泡只 overlay 在封面上，不占
                 // 番号行位置，长文件名格子不会被撑爆。
                 .overlay(alignment: .bottomLeading) {
@@ -704,9 +704,8 @@ struct TagListView: View {
 /// 手机竖屏 3 列、横屏 5 列、iPad 6 列，胶囊等宽等高
 /// （高 52、圆角 26），名字+数量居中一行全显示，
 /// 长名先缩字号（下限 0.75）不截断，数量永不截断。
-/// MKV 蓝、ISO 紫纯色区分；类型胶囊浅色 systemGray6
-/// 浅灰、深色 #2C2C2E，与白/黑底板拉开对比；全部
-/// 颜色按系统深浅色切换，无毛玻璃。
+/// 六个置顶标签与普通类型标签同一套样式：浅色
+/// systemGray6 浅灰、深色 #2C2C2E，跟随系统深浅色。
 struct TagCapsuleGrid: View {
     let formatGroups: [(value: String, entries: [LibraryEntry])]
     let genreGroups: [(value: String, entries: [LibraryEntry])]
@@ -832,7 +831,7 @@ struct TagCapsuleView: View {
     var body: some View {
         let dark = colorScheme == .dark
         // 六个置顶标签与普通类型标签同一套样式
-        // （2.9.7 定版）：跟随系统深浅色，浅色浅灰、
+        // （2.9.8 定版）：跟随系统深浅色，浅色浅灰、
         // 深色深灰，不再实色。顺序/计数/去向不变，
         // kind 只保留区分来源，不再决定颜色。
         let background = dark
@@ -854,20 +853,8 @@ struct TagCapsuleView: View {
         .frame(maxWidth: .infinity)
         .frame(height: 52)
         .background(background.opacity(0.45), in: Capsule())
-        .modifier(TagGlassModifier(enabled: true))
+        .liquidGlass(in: Capsule())
         .contentShape(Capsule())
-    }
-}
-
-/// 类型标签的液态玻璃层（六个置顶标签与普通标签共用）。
-private struct TagGlassModifier: ViewModifier {
-    let enabled: Bool
-    func body(content: Content) -> some View {
-        if enabled {
-            content.liquidGlass(in: Capsule())
-        } else {
-            content
-        }
     }
 }
 

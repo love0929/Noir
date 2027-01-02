@@ -165,10 +165,9 @@ final class LibraryStore: ObservableObject {
         (version: Int, value: [String: String])?
     private var cachedUncategorizedUngrouped:
         (version: Int, value: [LibraryEntry])?
-    /// 派生清单已存盘对应的数据版本；与 entriesVersion
-    /// 不一致时防抖重建存盘，下次进软件直接读清单。
-    private var derivedPersistedVersion = -1
-    private var derivedPersistTask: Task<Void, Never>?
+    /// 启动预加载（设置开关，默认开）的封面预载任务；
+    /// 关开关时取消。只在 App 打开时跑，无后台模式。
+    private var coverPreloadTask: Task<Void, Never>?
     /// 网盘导入页跨目录累计勾选（进子文件夹勾选不丢失，导入后清空）。
     @Published var importSelection: [String: DriveItem] = [:]
 
@@ -224,265 +223,195 @@ final class LibraryStore: ObservableObject {
             ].joined(separator: "\n").lowercased()
         }
         cachedSearchIndex = (entriesVersion, index)
-        scheduleDerivedIndexPersist()
         return index
     }
 
-    // MARK: - 派生清单（导入完固定、重进不缓冲）
+    /// 进 App 预缓冲：启动后分步把各页重活（分组/
+    /// 列表/搜索索引）提前算好存进版本缓存，首屏
+    /// 滚动、切页、搜索直接拿现成的。无界面提示，
+    /// 不挡首帧（每步让出主线程），App 关闭不运行
+    /// （无后台模式）。缓存都按 entriesVersion 失效，
+    /// 数据一变自动重算，不会用到旧数；预热中途
+    /// 数据变化也无妨，后续访问按新版本重算。
+    /// 启动预加载开关（设置页同名开关，默认开）：
+    /// 开时每次启动预缓冲派生数据 + 封面，关时
+    /// 滑到哪加载哪。UserDefaults 持久化。
+    static let startupPreloadKey = "startupPreloadEnabled"
 
-    /// 2.9.6 起去掉启动预加载：导入/数据变化后把分组、
-    /// 计数、搜索索引算好存盘（派生清单）；退软件重进
-    /// 指纹对上直接读清单填充缓存，不再全库重新清点。
-    /// 后续加片、加预览图、删片、刮削、改分类只要动了
-    /// entries（didSet 自增版本）或演员分类，派生缓存
-    /// 按版本失效、数字实时重算，并防抖把新清单存盘；
-    /// 指纹对不上（清单损坏/没来得及存）自动重新清点
-    /// 一次兜底。封面滑到哪解码哪，不再预载。
-    private struct DerivedIndexCache: Codable {
-        struct Group: Codable {
-            var value: String
-            var ids: [String]
-        }
-        var fingerprint: String
-        var visibleIDs: [String]
-        var identifiedIDs: [String]
-        var failedIDs: [String]
-        var uncategorizedUngroupedIDs: [String]
-        var genreGroups: [Group]
-        var formatGroups: [Group]
-        var actressGroups: [Group]
-        var searchIndex: [String: String]
+    var startupPreloadEnabled: Bool {
+        UserDefaults.standard
+            .object(forKey: Self.startupPreloadKey) as? Bool ?? true
     }
 
-    private nonisolated static var derivedIndexURL: URL {
-        persistentDirectory
-            .appendingPathComponent("derived-index.json")
-    }
-
-    /// 分组相关字段的确定性指纹（FNV-1a，不用随机
-    /// 种子 Hasher，跨启动一致）。逻辑口径一变改盐，
-    /// 旧清单自动作废，不拿旧口径数字显示。
-    private nonisolated static func derivedFingerprint(
-        entries: [LibraryEntry],
-        profiles: [String: ActressProfile]
-    ) -> String {
-        var hash: UInt64 = 14695981039346656037
-        func mix(_ text: String) {
-            for byte in text.utf8 {
-                hash ^= UInt64(byte)
-                hash &*= 1099511628211
-            }
-            hash ^= 0xFF
-            hash &*= 1099511628211
-        }
-        mix("derived-v1-296-noPreview-actressOnly")
-        mix("\(entries.count)")
-        for entry in entries {
-            mix(entry.id)
-            mix(entry.code)
-            mix(entry.displayTitle)
-            mix(entry.effectiveLeadActress ?? "")
-            mix(entry.effectiveCategoryActress ?? "")
-            mix(entry.uncategorizedFolderID ?? "")
-            mix(entry.isLibraryVisible ? "1" : "0")
-            mix(entry.isIdentified ? "1" : "0")
-            mix("\(entry.previewImageCount)")
-            mix(entry.hasSubtitles ? "1" : "0")
-            mix("\(entry.files.count)")
-            for file in entry.files {
-                mix(file.fileExtension)
-            }
-            for tag in entry.metadata?.tags ?? [] {
-                mix(tag)
-            }
-        }
-        for name in profiles.keys.sorted() {
-            mix(name)
-            mix(profiles[name]?.category.rawValue ?? "")
-        }
-        let hex = String(hash, radix: 16)
-        return String(repeating: "0",
-                      count: max(0, 16 - hex.count)) + hex
-    }
-
-    /// 纯计算派生清单（主线程与后台共用同一套口径，
-    /// 与各分组 getter 完全一致，计数列表同源）。
-    private nonisolated static func computeDerivedIndex(
-        entries: [LibraryEntry],
-        profiles: [String: ActressProfile]
-    ) -> DerivedIndexCache {
-        let visible = entries.filter { $0.isLibraryVisible }
-        func groups(
-            _ value: [(value: String, entries: [LibraryEntry])]
-        ) -> [DerivedIndexCache.Group] {
-            value.map {
-                DerivedIndexCache.Group(
-                    value: $0.value, ids: $0.entries.map { $0.id })
-            }
-        }
-        var search: [String: String] = [:]
-        search.reserveCapacity(visible.count)
-        for entry in visible {
-            search[entry.id] = [
-                entry.code,
-                entry.displayTitle,
-                entry.effectiveLeadActress ?? "",
-                entry.effectiveCategoryActress ?? "",
-                entry.metadata?.tags.joined(separator: "\n") ?? ""
-            ].joined(separator: "\n").lowercased()
-        }
-        return DerivedIndexCache(
-            fingerprint: derivedFingerprint(
-                entries: entries, profiles: profiles),
-            visibleIDs: visible.map { $0.id },
-            identifiedIDs: entries.filter {
-                $0.isIdentified && $0.uncategorizedFolderID == nil
-            }.map { $0.id },
-            failedIDs: entries.filter {
-                !$0.isLibraryVisible
-            }.map { $0.id },
-            uncategorizedUngroupedIDs: entries.filter {
-                !$0.isIdentified && $0.uncategorizedFolderID == nil
-            }.map { $0.id },
-            genreGroups: groups(computeGenreGroups(
-                entries: entries, visible: visible,
-                profiles: profiles)),
-            formatGroups: groups(computeFormatGroups(
-                visible: visible)),
-            actressGroups: groups(computeActressGroups(
-                visible: visible)),
-            searchIndex: search)
-    }
-
-    /// 把算好的清单填充进内存版本缓存（读盘命中与
-    /// 导入后建清单共用）。
-    private func applyDerivedIndex(_ index: DerivedIndexCache) {
-        var byID: [String: LibraryEntry] = [:]
-        byID.reserveCapacity(entries.count)
-        for entry in entries where byID[entry.id] == nil {
-            byID[entry.id] = entry
-        }
-        func resolve(_ ids: [String]) -> [LibraryEntry] {
-            ids.compactMap { byID[$0] }
-        }
-        func resolveGroups(
-            _ groups: [DerivedIndexCache.Group]
-        ) -> [(value: String, entries: [LibraryEntry])] {
-            groups.map {
-                (value: $0.value, entries: resolve($0.ids))
-            }
-        }
-        cachedVisible = (entriesVersion, resolve(index.visibleIDs))
-        cachedIdentified = (entriesVersion,
-                            resolve(index.identifiedIDs))
-        cachedFailed = (entriesVersion, resolve(index.failedIDs))
-        cachedUncategorizedUngrouped = (
-            entriesVersion,
-            resolve(index.uncategorizedUngroupedIDs))
-        cachedGenreGroups = (entriesVersion,
-                             resolveGroups(index.genreGroups))
-        cachedFormatGroups = (entriesVersion,
-                              resolveGroups(index.formatGroups))
-        cachedActressGroups = (entriesVersion,
-                               resolveGroups(index.actressGroups))
-        cachedSearchIndex = (entriesVersion, index.searchIndex)
-    }
-
-    /// 启动读派生清单：指纹对上才填充缓存，首屏直接
-    /// 显示不重新清点；对不上删旧文件、正常计算，
-    /// 并安排后台重建存盘兜底。
-    private func loadDerivedIndexCache() {
-        let url = Self.derivedIndexURL
-        guard let data = try? Data(contentsOf: url),
-              let index = try? JSONDecoder().decode(
-                  DerivedIndexCache.self, from: data) else {
-            scheduleDerivedIndexPersist()
-            return
-        }
-        guard index.fingerprint == Self.derivedFingerprint(
-            entries: entries, profiles: actressProfiles) else {
-            try? FileManager.default.removeItem(at: url)
-            scheduleDerivedIndexPersist()
-            return
-        }
-        applyDerivedIndex(index)
-        derivedPersistedVersion = entriesVersion
-    }
-
-    /// 数据变化后防抖重建清单存盘：版本稳定 2.5 秒
-    /// 才在后台算+写，不挡操作；期间又变就重新计时。
-    /// 没来得及存就退软件，下次指纹对不上自动重算，
-    /// 数字不会错，只是那一次慢一点。
-    func scheduleDerivedIndexPersist() {
-        guard derivedPersistedVersion != entriesVersion
-        else { return }
-        derivedPersistTask?.cancel()
-        let version = entriesVersion
-        let snapshotEntries = entries
-        let snapshotProfiles = actressProfiles
-        derivedPersistTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            guard !Task.isCancelled else { return }
-            let written = await Task.detached(
-                priority: .utility
-            ) { () -> Bool in
-                let index = Self.computeDerivedIndex(
-                    entries: snapshotEntries,
-                    profiles: snapshotProfiles)
-                guard let data = try? JSONEncoder().encode(index)
-                else { return false }
-                do {
-                    try data.write(to: Self.derivedIndexURL,
-                                   options: .atomic)
-                    return true
-                } catch {
-                    return false
-                }
-            }.value
-            guard written, let self,
-                  self.entriesVersion == version else { return }
-            self.derivedPersistedVersion = version
+    /// 设置页拨开关即时生效：开则立刻开始预加载，
+    /// 关则取消进行中的预载、清内存图缓存并恢复
+    /// 原缓存上限，方便开关各测一次对比。
+    func setStartupPreloadEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(
+            enabled, forKey: Self.startupPreloadKey)
+        CoverImageLoader.setPreloadEnabled(enabled)
+        if enabled {
+            prewarmDerivedData()
+        } else {
+            coverPreloadTask?.cancel()
+            coverPreloadTask = nil
+            CoverImageLoader.clearMemoryCache()
         }
     }
 
-    /// 导入完成后立刻建清单存盘并填充缓存（导入进度
-    /// 「建立清单中」阶段）：之后退软件重进直接读。
-    func rebuildDerivedIndexAndPersist() async {
-        derivedPersistTask?.cancel()
-        let version = entriesVersion
-        let snapshotEntries = entries
-        let snapshotProfiles = actressProfiles
-        let index = await Task.detached(priority: .userInitiated) {
-            let computed = Self.computeDerivedIndex(
-                entries: snapshotEntries,
-                profiles: snapshotProfiles)
-            if let data = try? JSONEncoder().encode(computed) {
-                try? data.write(to: Self.derivedIndexURL,
-                                options: .atomic)
-            }
-            return computed
-        }.value
-        guard entriesVersion == version else {
-            scheduleDerivedIndexPersist()
-            return
+    func prewarmDerivedData() {
+        guard startupPreloadEnabled else { return }
+        CoverImageLoader.setPreloadEnabled(true)
+        Task { @MainActor [weak self] in
+            guard let self, self.startupPreloadEnabled
+            else { return }
+            await Task.yield()
+            _ = self.visibleEntries
+            await Task.yield()
+            _ = self.identifiedEntries
+            await Task.yield()
+            _ = self.continueWatching
+            await Task.yield()
+            _ = self.genreGroups
+            await Task.yield()
+            _ = self.formatGroups
+            await Task.yield()
+            _ = self.actressGroups
+            await Task.yield()
+            _ = self.uncategorizedUngroupedEntries
+            await Task.yield()
+            _ = self.searchIndex()
+            await Task.yield()
+            _ = self.entry(code: "")
+            guard self.startupPreloadEnabled else { return }
+            self.startCoverPreload()
         }
-        applyDerivedIndex(index)
-        derivedPersistedVersion = version
     }
 
-    /// 女优/女演员真实计数（备份完成卡用）：按演员
-    /// 分组 + 档案分类当场数，与演员页口径一致。
-    func currentActressCounts() -> (actresses: Int, performers: Int) {
-        var actresses = 0
-        var performers = 0
+    /// 封面预载：只解码本地已有缓存文件进内存缓存
+    /// （格子读的同一份 CoverImageLoader 缓存），
+    /// 本地缺失的跳过、绝不为预载去联网下载。
+    /// 顺序：继续观看大卡 → 识别影片前排（首屏）
+    /// → 演员头像 → 识别影片接下来 180 部为止。
+    /// 2.9.8 流畅度收界：不再把全库几千张封面排队
+    /// 预载、也不预载 2400px 详情大图，预载走独立
+    /// 低优先级通道（见 CoverImageLoader），不和滑动
+    /// 中的可见封面抢解码；其余封面滑到哪解码哪，
+    /// 内存缓存照常命中。关开关取消。
+    private func startCoverPreload() {
+        coverPreloadTask?.cancel()
+        struct Item {
+            let memoryKey: String
+            let cacheKey: String
+            let urlString: String?
+            let maxPixel: CGFloat
+            let crop: Bool
+        }
+        var items: [Item] = []
+        var seen: Set<String> = []
+        func add(_ item: Item) {
+            guard seen.insert(item.memoryKey).inserted
+            else { return }
+            items.append(item)
+        }
+        func posterItem(_ entry: LibraryEntry) -> Item {
+            Item(memoryKey: CoverImageLoader.coverMemoryKey(
+                    cacheKey: entry.posterCacheKey,
+                    urlString: entry.posterURL,
+                    maxPixelDimension: 420,
+                    revision: coverRevision,
+                    cropRightHalf:
+                        entry.posterNeedsRightHalfCrop),
+                 cacheKey: entry.posterCacheKey,
+                 urlString: entry.posterURL,
+                 maxPixel: 420,
+                 crop: entry.posterNeedsRightHalfCrop)
+        }
+        for item in continueWatching.prefix(12) {
+            let entry = item.entry
+            add(Item(memoryKey: CoverImageLoader.coverMemoryKey(
+                        cacheKey: entry.mainCoverCacheKey,
+                        urlString: entry.coverURL,
+                        maxPixelDimension: 1000,
+                        revision: coverRevision,
+                        cropRightHalf: false),
+                     cacheKey: entry.mainCoverCacheKey,
+                     urlString: entry.coverURL,
+                     maxPixel: 1000, crop: false))
+        }
+        let identified = identifiedEntries
+        for entry in identified.prefix(60) {
+            add(posterItem(entry))
+        }
         for group in actressGroups {
-            if actressCategory(for: group.value) == .actress {
-                actresses += 1
+            let profile = actressProfile(for: group.value)
+            let avatarURL = group.entries
+                .first {
+                    $0.effectiveLeadActress == group.value
+                        && !($0.metadata?
+                            .leadActressAvatarURL ?? "")
+                            .isEmpty
+                }?.metadata?.leadActressAvatarURL
+                ?? group.entries
+                    .compactMap {
+                        $0.metadata?.leadActressAvatarURL
+                    }
+                    .first { !$0.isEmpty }
+            let customKey = profile?.customAvatarKey
+            let revision = Int(
+                profile?.updatedAt.timeIntervalSince1970 ?? 0)
+            let memoryKey = CoverImageLoader.avatarMemoryKey(
+                name: group.value, customAvatarKey: customKey,
+                avatarURL: avatarURL, revision: revision)
+            // 与头像格子一致：自定义头像优先（720px），
+            // 文件缺失才回退 JavDB 头像（360px）。
+            if let customKey,
+               CoverCache.shared.hasCachedFile(for: customKey) {
+                add(Item(memoryKey: memoryKey,
+                         cacheKey: customKey, urlString: nil,
+                         maxPixel: 720, crop: false))
             } else {
-                performers += 1
+                add(Item(memoryKey: memoryKey,
+                         cacheKey: CoverCache.avatarCacheKey(
+                            for: group.value),
+                         urlString: avatarURL,
+                         maxPixel: 360, crop: false))
             }
         }
-        return (actresses, performers)
+        for entry in identified.dropFirst(60).prefix(180) {
+            add(posterItem(entry))
+        }
+        let queue = items
+        coverPreloadTask = Task(priority: .utility) {
+            var index = 0
+            while index < queue.count {
+                if Task.isCancelled { return }
+                let batch = Array(
+                    queue[index..<min(index + 8, queue.count)])
+                index += batch.count
+                await withTaskGroup(of: Void.self) { group in
+                    for item in batch {
+                        group.addTask {
+                            // 本地没有缓存文件就跳过，
+                            // 预载不联网、不下载。
+                            guard CoverCache.shared
+                                .hasCachedFile(for: item.cacheKey)
+                            else { return }
+                            _ = await CoverImageLoader.load(
+                                memoryKey: item.memoryKey,
+                                cacheKey: item.cacheKey,
+                                urlString: item.urlString,
+                                maxPixelDimension: item.maxPixel,
+                                cropRightHalf: item.crop,
+                                background: true)
+                        }
+                    }
+                }
+                // 批间歇一下，把 CPU 让给滑动与操作。
+                try? await Task.sleep(
+                    nanoseconds: 30_000_000)
+            }
+        }
     }
 
     /// 按身份键定位条目下标；找不到再按真番号兜底
@@ -630,12 +559,26 @@ final class LibraryStore: ObservableObject {
         profile.categoryChosen = true
         profile.updatedAt = Date()
         actressProfiles[name] = profile
-        // 分类决定无预览图口径与演员页名单： bump 派生
-        // 版本让分组缓存失效、数字实时变，并重建清单。
+        // 分类决定无预览图口径与演员页名单：bump 版本
+        // 让分组缓存失效、数字实时变（2.9.8）。
         entriesVersion += 1
         objectWillChange.send()
-        scheduleDerivedIndexPersist()
         saveCache()
+    }
+
+    /// 女优/女演员真实计数（备份完成卡用）：按演员
+    /// 分组 + 档案分类当场数，与演员页口径一致。
+    func currentActressCounts() -> (actresses: Int, performers: Int) {
+        var actresses = 0
+        var performers = 0
+        for group in actressGroups {
+            if actressCategory(for: group.value) == .actress {
+                actresses += 1
+            } else {
+                performers += 1
+            }
+        }
+        return (actresses, performers)
     }
 
     /// 保存自定义头像（已截好的方图 JPEG）。返回是否
@@ -1133,38 +1076,30 @@ final class LibraryStore: ObservableObject {
         return changed
     }
 
-    /// 格式分组（类型分类置顶 MKV / ISO / 合并条目）：
-    /// 只认这两种扩展名（大小写不敏感），按可见条目
-    /// 任一文件命中计数。恒返回三组（数量可为 0），
-    /// 顺序 MKV、ISO、合并条目，与有预览图/无预览图/
-    /// 有字幕拼成六个实色标签。
-    nonisolated static func computeFormatGroups(
-        visible: [LibraryEntry]
-    ) -> [(value: String, entries: [LibraryEntry])] {
-        var mkv: [LibraryEntry] = []
-        var iso: [LibraryEntry] = []
-        var merged: [LibraryEntry] = []
-        for entry in visible {
-            let exts = Set(entry.files.map { $0.fileExtension })
-            if exts.contains("mkv") { mkv.append(entry) }
-            if exts.contains("iso") { iso.append(entry) }
-            // 合并条目：一条含多个网盘文件，移出到只剩
-            // 一个自动离开本分类，数量随版本同步。
-            if entry.files.count > 1 { merged.append(entry) }
-        }
-        return [(value: "MKV", entries: mkv),
-                (value: "ISO", entries: iso),
-                (value: "合并条目", entries: merged)]
-    }
-
+    /// 格式分组（标签页置顶 MKV / ISO）：只认
+    /// 这两种扩展名（大小写不敏感），按可见条目任一
+    /// 文件命中计数，与类型分组同一口径。恒返回两组
+    /// （数量可为 0），顺序 MKV 在前、ISO 在后。
     var formatGroups: [(value: String, entries: [LibraryEntry])] {
         if let cached = cachedFormatGroups,
            cached.version == entriesVersion {
             return cached.value
         }
-        let value = Self.computeFormatGroups(visible: visibleEntries)
+        var mkv: [LibraryEntry] = []
+        var iso: [LibraryEntry] = []
+        var merged: [LibraryEntry] = []
+        for entry in visibleEntries {
+            let exts = Set(entry.files.map { $0.fileExtension })
+            if exts.contains("mkv") { mkv.append(entry) }
+            if exts.contains("iso") { iso.append(entry) }
+            // 合并条目：一条含多个网盘文件，移出到只剩
+            // 一个自动离开本分类，数量随 entriesVersion 同步。
+            if entry.files.count > 1 { merged.append(entry) }
+        }
+        let value = [(value: "MKV", entries: mkv),
+                     (value: "ISO", entries: iso),
+                     (value: "合并条目", entries: merged)]
         cachedFormatGroups = (entriesVersion, value)
-        scheduleDerivedIndexPersist()
         return value
     }
 
@@ -1250,7 +1185,6 @@ final class LibraryStore: ObservableObject {
         }
         let value = entries.filter { $0.isLibraryVisible }
         cachedVisible = (entriesVersion, value)
-        scheduleDerivedIndexPersist()
         return value
     }
 
@@ -1262,7 +1196,6 @@ final class LibraryStore: ObservableObject {
         }
         let value = entries.filter { !$0.isLibraryVisible }
         cachedFailed = (entriesVersion, value)
-        scheduleDerivedIndexPersist()
         return value
     }
 
@@ -1278,7 +1211,6 @@ final class LibraryStore: ObservableObject {
             $0.isIdentified && $0.uncategorizedFolderID == nil
         }
         cachedIdentified = (entriesVersion, value)
-        scheduleDerivedIndexPersist()
         return value
     }
 
@@ -1293,7 +1225,6 @@ final class LibraryStore: ObservableObject {
             !$0.isIdentified && $0.uncategorizedFolderID == nil
         }
         cachedUncategorizedUngrouped = (entriesVersion, value)
-        scheduleDerivedIndexPersist()
         return value
     }
 
@@ -1483,24 +1414,24 @@ final class LibraryStore: ObservableObject {
         saveCache()
     }
 
-    /// 类型分组（媒体库首页）：按版本缓存，避免每次
-    /// body 把每部影片按每个类型复制一遍再排序。
-    /// 置顶三个状态标签（2.9.6 六个实色标签的后三个）：
-    /// 有预览图按全部条目计数（含未归类）；无预览图
-    /// 只数女优影片——主演分类归属在女优分类（与演员
-    /// 页同一来源：effectiveCategoryActress + 档案
-    /// 分类，未选过分类默认女优）且无预览图，女演员
-    /// 与无分类演员的影片不进，计数与点进去的列表
-    /// 同一份 entries、同源对账；有字幕按全部条目。
-    /// 三个恒显示（哪怕 0 部），顺序固定排在格式三
-    /// 标签之后。同名刮削标签让位给状态口径，不混数。
-    nonisolated static func computeGenreGroups(
-        entries: [LibraryEntry],
-        visible: [LibraryEntry],
-        profiles: [String: ActressProfile]
-    ) -> [(value: String, entries: [LibraryEntry])] {
+    /// 类型分组（媒体库首页）：按版本缓存，避免每次 body 把
+    /// 每部影片按每个类型复制一遍再排序。置顶三个状态
+    /// 标签（2.9.8 六个置顶标签的后三个）：有预览图按
+    /// 全部条目计数（含未归类）；无预览图只数女优影片
+    /// ——主演分类归属在女优分类（与演员页同一来源：
+    /// effectiveCategoryActress + 档案分类，未选过分类
+    /// 默认女优）且无预览图，女演员与无分类演员的影片
+    /// 不进，计数与点进去的列表同一份 entries、同源
+    /// 对账；有字幕按全部条目。三个恒显示（哪怕 0 部），
+    /// 顺序固定排在格式三标签之后。同名刮削标签让位给
+    /// 状态口径，不混数。
+    var genreGroups: [(value: String, entries: [LibraryEntry])] {
+        if let cached = cachedGenreGroups,
+           cached.version == entriesVersion {
+            return cached.value
+        }
         var grouped: [String: [LibraryEntry]] = [:]
-        for entry in visible {
+        for entry in visibleEntries {
             // 同一条目同一标签只计一次：刮削标签里若有
             // 重复项，不去重会把同一部数两遍、网格里
             // 同一身份出现两次，格子变空、全选数量对不上。
@@ -1526,8 +1457,7 @@ final class LibraryStore: ObservableObject {
             guard !entry.hasPreviewImages,
                   let actress = entry.effectiveCategoryActress,
                   !actress.isEmpty else { return false }
-            return (profiles[actress]?.category ?? .actress)
-                == .actress
+            return actressCategory(for: actress) == .actress
         }
         let withPreview = entries.filter { $0.hasPreviewImages }
         // 倒序插入，最终顺序：有预览图、无预览图、有字幕。
@@ -1537,28 +1467,18 @@ final class LibraryStore: ObservableObject {
                       entries: noPreviewActressOnly), at: 0)
         value.insert((value: LibraryEntry.previewTagName,
                       entries: withPreview), at: 0)
-        return value
-    }
-
-    var genreGroups: [(value: String, entries: [LibraryEntry])] {
-        if let cached = cachedGenreGroups,
-           cached.version == entriesVersion {
-            return cached.value
-        }
-        let value = Self.computeGenreGroups(
-            entries: entries, visible: visibleEntries,
-            profiles: actressProfiles)
         cachedGenreGroups = (entriesVersion, value)
-        scheduleDerivedIndexPersist()
         return value
     }
 
     /// 主演女优分组（女优页）：按版本缓存。
-    nonisolated static func computeActressGroups(
-        visible: [LibraryEntry]
-    ) -> [(value: String, entries: [LibraryEntry])] {
+    var actressGroups: [(value: String, entries: [LibraryEntry])] {
+        if let cached = cachedActressGroups,
+           cached.version == entriesVersion {
+            return cached.value
+        }
         var grouped: [String: [LibraryEntry]] = [:]
-        for entry in visible {
+        for entry in visibleEntries {
             // 按分类归属分组：手动归类的归目标演员
             // （只归类不改名时主演名仍是原名，分类跟目标走）。
             if let lead = entry.effectiveCategoryActress,
@@ -1566,22 +1486,13 @@ final class LibraryStore: ObservableObject {
                 grouped[lead, default: []].append(entry)
             }
         }
-        return grouped.map { (value: $0.key, entries: $0.value) }
+        let value = grouped.map { (value: $0.key, entries: $0.value) }
             .sorted {
                 $0.entries.count != $1.entries.count
                     ? $0.entries.count > $1.entries.count
                     : $0.value < $1.value
             }
-    }
-
-    var actressGroups: [(value: String, entries: [LibraryEntry])] {
-        if let cached = cachedActressGroups,
-           cached.version == entriesVersion {
-            return cached.value
-        }
-        let value = Self.computeActressGroups(visible: visibleEntries)
         cachedActressGroups = (entriesVersion, value)
-        scheduleDerivedIndexPersist()
         return value
     }
 
@@ -2390,7 +2301,7 @@ final class LibraryStore: ObservableObject {
     init() {
         cookie = KeychainStore.load()
         loadCache()
-        loadDerivedIndexCache()
+        prewarmDerivedData()
     }
 
     // MARK: - 登录
@@ -4159,9 +4070,6 @@ final class LibraryStore: ObservableObject {
     private var cacheSaveInFlight = false
 
     func saveCache() {
-        // 数据落盘的同时安排派生清单防抖存盘（版本没变
-        // 时内部直接返回，播放进度存盘不触发重建）。
-        scheduleDerivedIndexPersist()
         pendingCacheSnapshot = LibraryCache(
             entries: entries,
             unrecognizedFiles: unrecognizedFiles,
@@ -4316,10 +4224,6 @@ final class LibraryStore: ObservableObject {
         // 丢弃待写快照，删除排在存盘队列尾部执行，保证在途
         // 写入不会在清空后把旧缓存写回来。
         pendingCacheSnapshot = nil
-        derivedPersistTask?.cancel()
-        derivedPersistedVersion = -1
-        try? FileManager.default.removeItem(
-            at: Self.derivedIndexURL)
         let mainURL = cacheFileURL
         let backupURL = cacheBackupURL
         saveQueue.async {
@@ -4698,7 +4602,7 @@ final class CoverCache {
     /// JavDB CDN 的 XOR 包装字节原样落盘，导出打包时
     /// 原样进包；此前这里只认明文图片头，包装封面被
     /// 全部静默拒绝，导入完本地封面目录是空的、退软件
-    /// 重进只能重新下载（2.9.7 修：与 cachedData/store
+    /// 重进只能重新下载（2.9.8 修：与 cachedData/store
     /// 同口径，先解包再落盘）。
     @discardableResult
     func restoreCoverFile(from source: URL, code: String) -> Bool {

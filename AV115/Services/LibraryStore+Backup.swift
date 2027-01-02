@@ -121,7 +121,7 @@ extension LibraryStore {
             magic: KinoBackupManifest.magicValue,
             formatVersion: KinoBackupManifest.currentFormatVersion,
             exportedAt: Date(),
-            appVersion: "2.9.7",
+            appVersion: "2.9.8",
             entries: backupEntries,
             unrecognizedFiles: unrecognizedFiles,
             uncategorizedFolders: uncategorizedFolders,
@@ -263,7 +263,7 @@ extension LibraryStore {
             + "或发给另一台设备导入。"
         // 本地封面目录为空却有影片时明说：包里没有
         // 封面，导入另一台设备封面要重新下载，不许
-        // 当成完整备份假报（2.9.7）。
+        // 当成完整备份假报。
         let exportCoverNote = expectedEntries > 0
             && expectedCovers == 0
             ? " · 注意：本地无封面文件，包内不含封面"
@@ -482,7 +482,7 @@ extension LibraryStore {
                 0.60 + 0.15 * min(fraction, 1), phase: "合并中")
         }
 
-        // 封面落盘（75%–92%）：本地缺失才写；已有且
+        // 封面落盘（75%–95%）：本地缺失才写；已有且
         // 备份较新才覆盖，不拿旧封面盖掉本地新封面。
         // 分段让出主线程。
         reporter.report(0.75, phase: "写入封面中")
@@ -494,7 +494,7 @@ extension LibraryStore {
         for (index, cover) in manifest.covers.enumerated() {
             if index % 50 == 0 {
                 if !manifest.covers.isEmpty {
-                    let value = 0.75 + 0.17 * Double(index)
+                    let value = 0.75 + 0.20 * Double(index)
                         / Double(manifest.covers.count)
                     reporter.report(value, phase: "写入封面中")
                     backupProgress = max(backupProgress, value)
@@ -547,7 +547,7 @@ extension LibraryStore {
         // 演员档案同步：备份里有的覆盖同名本地档案，
         // 没有的本地档案保留；头像文件缺失/损坏的档案
         // 整条跳过，本地原档案不动，不影响片库合并。
-        reporter.report(0.92, phase: "同步演员档案中")
+        reporter.report(0.95, phase: "同步演员档案中")
         backupProgressPhase = "同步演员档案中"
         let profileSummary = applyBackupProfiles(
             manifest, stagingAvatars: stagingAvatars)
@@ -557,12 +557,6 @@ extension LibraryStore {
             CoverImageLoader.clearMemoryCache()
         }
         saveCache()
-        // 建派生清单存盘（94%–99%）：之后退软件重进
-        // 直接读清单，不再全库重新清点缓冲。
-        reporter.report(0.94, phase: "建立清单中")
-        backupProgress = max(backupProgress, 0.94)
-        backupProgressPhase = "建立清单中"
-        await rebuildDerivedIndexAndPersist()
 
         // 完成计数当场真实数：影片 = 导入后库内条目，
         // 图片 = 本地封面目录 + 自定义头像目录真实
@@ -574,7 +568,7 @@ extension LibraryStore {
         let actressCounts = currentActressCounts()
         // 封面对账：包内封面 = 写入 + 本地已有跳过 +
         // 解包缺失 + 写入失败，任何一张没落盘都明说，
-        // 不许静默假装成功（2.9.7）。
+        // 不许静默假装成功。
         var coverNote = ""
         if manifest.covers.isEmpty, !entries.isEmpty {
             coverNote = "注意：备份包内没有封面文件，"
