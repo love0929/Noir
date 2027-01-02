@@ -570,28 +570,32 @@ struct PosterCell: View, Equatable {
                         PlaybackProgressBar(fraction: fraction)
                     }
                 }
-            // 番号后气泡（2.9.4）：蓝实底「预览图N」+
+            // 番号后气泡（2.9.5 定版）：蓝实底「预览图N」+
             // 红实底「字幕」，与番号同字号、垂直对齐，
-            // 不再压封面。窄格塞不下时气泡整行落到
-            // 番号下方左对齐，字号不缩。
-            ViewThatFits(in: .horizontal) {
+            // 不再压封面。一个气泡时恒跟在番号后同一行，
+            // 番号太长截断让位、气泡不掉行；两个气泡时
+            // 气泡整行落到番号下方。番号绝不 fixedSize：
+            // 长文件名番号会把格子撑爆、封面标题叠到
+            // 相邻格（2.9.4 真机回归，2.9.3 是截断的）。
+            if hasPreviewBadge && entry.hasSubtitles {
+                codeText
+                HStack(alignment: .center, spacing: 4) {
+                    previewBadge
+                    subtitleBadge
+                }
+            } else {
                 HStack(alignment: .center, spacing: 4) {
                     codeText
                     previewBadge
                     subtitleBadge
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    codeText
-                    HStack(alignment: .center, spacing: 4) {
-                        previewBadge
-                        subtitleBadge
-                    }
                 }
             }
             Text(entry.displayTitle)
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -603,12 +607,19 @@ struct PosterCell: View, Equatable {
         .contentShape(Rectangle())
     }
 
+    private var hasPreviewBadge: Bool {
+        entry.previewImageCount > 0
+    }
+
+    /// 番号一行截断（省略号），宽度只占格子剩余空间：
+    /// 气泡 fixedSize 优先，番号让位，格子宽度不变。
     private var codeText: some View {
         Text(entry.code)
             .font(.system(size: 15, weight: .bold))
             .foregroundStyle(.primary)
             .lineLimit(1)
-            .fixedSize()
+            .truncationMode(.tail)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -623,6 +634,7 @@ struct PosterCell: View, Equatable {
                 .padding(.vertical, 2)
                 .background(Capsule().fill(
                     Color(red: 0, green: 0.478, blue: 1.0)))
+                .layoutPriority(1)
         }
     }
 
@@ -638,6 +650,7 @@ struct PosterCell: View, Equatable {
                 .padding(.vertical, 2)
                 .background(Capsule().fill(
                     Color(red: 1.0, green: 0.176, blue: 0.333)))
+                .layoutPriority(1)
         }
     }
 

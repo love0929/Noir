@@ -215,7 +215,7 @@ extension LibraryStore {
             formatVersion:
                 KinoBackupManifest.currentFormatVersion,
             exportedAt: exportedAt,
-            appVersion: "2.9.4",
+            appVersion: "2.9.5",
             entries: backupEntries,
             unrecognizedFiles: snapshotUnrecognized,
             uncategorizedFolders: snapshotFolders,

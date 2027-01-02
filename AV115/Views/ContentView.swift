@@ -1206,21 +1206,36 @@ struct SettingsView: View {
                 // 解包/合并/写入封面/建立索引）。
                 VStack(spacing: 14) {
                     Text(store.backupProgressTitle).font(.headline)
+                    // 填充宽度严格等于百分比（2.9.5 修：
+                    // 旧版最小宽度 84=胶囊高度，低百分比
+                    // 蓝色变成一个圆球、宽度与数字对不上）。
+                    // 用矩形填充 + 胶囊裁剪，低百分比也是
+                    // 一条贴左的蓝色带；数字压在蓝色上变白、
+                    // 在底色上保持主色，始终可读。
                     ZStack(alignment: .leading) {
                         Capsule()
                             .fill(Color.secondary.opacity(0.18))
-                        Capsule()
+                        Rectangle()
                             .fill(Color.accentColor)
-                            .frame(width: max(
-                                84,
-                                260 * min(max(
-                                    store.backupProgress, 0), 1)))
+                            .frame(width: 260 * min(max(
+                                store.backupProgress, 0), 1))
                         Text("\(min(99, max(1, Int(store.backupProgress * 100))))%")
                             .font(.system(size: 40, weight: .bold,
                                           design: .rounded))
                             .foregroundStyle(.primary)
                             .frame(width: 260)
+                        Text("\(min(99, max(1, Int(store.backupProgress * 100))))%")
+                            .font(.system(size: 40, weight: .bold,
+                                          design: .rounded))
+                            .foregroundStyle(.white)
+                            .frame(width: 260)
+                            .mask(alignment: .leading) {
+                                Rectangle().frame(
+                                    width: 260 * min(max(
+                                        store.backupProgress, 0), 1))
+                            }
                     }
+                    .clipShape(Capsule())
                     .frame(width: 260, height: 84)
                     .animation(.linear(duration: 0.15),
                                value: store.backupProgress)
@@ -1688,7 +1703,7 @@ struct SettingsView: View {
 
 extension SettingsView {
     /// 关于页版本（2.0 全新 UI）。
-    static var versionText: String { "v2.9.4" }
+    static var versionText: String { "v2.9.5" }
 }
 
 // MARK: - 设置行组件
